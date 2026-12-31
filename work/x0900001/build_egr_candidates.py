@@ -9,7 +9,8 @@ EGR off = target opening maps zeroed + all EGR DTC masks zeroed:
     (P0400 var 0x00 at 0x72CA4 is already 00 00 in stock)
 
 Optional overlays:
-  * fan 108/105: 0x73398 = 195 (0xC3), 0x73399 = 199 (0xC7)
+  * fan profile (stage 1 ON≈108/off≈105 °C; stage 2 ON≈112/off≈109; stage 3/4 ON≈114/off≈111):
+      0x73398/99 = 195/199, 0x7339A/9B = 200/204, 0x7339C/9D = 203/207, 0x7339E/9F = 203/207
   * E2: masks 0x72C6A, 0x72C6C, 0x72C6E, 0x72C70, 0x72CAC -> 00 00
 """
 
@@ -47,8 +48,16 @@ def apply_e2(data: bytearray) -> None:
 
 
 def apply_fan(data: bytearray) -> None:
-    data[0x73398] = 195  # 199 -> 195, stage 1 OFF (≈105 °C)
-    data[0x73399] = 199  # 203 -> 199, stage 1 ON  (≈108 °C)
+    # Table H pairs [off, on] for stages 1..4, calibrated to ECT display ≈
+    # ((R-1)*3)//4 - 40 at warm D0000E09=194 (same model as stock stage 1).
+    data[0x73398] = 195  # stage 1 OFF (≈105 °C), stock 199
+    data[0x73399] = 199  # stage 1 ON  (≈108 °C), stock 203
+    data[0x7339A] = 200  # stage 2 OFF (≈109 °C), stock 202
+    data[0x7339B] = 204  # stage 2 ON  (≈112 °C), stock 206
+    data[0x7339C] = 203  # stage 3 OFF (≈111 °C), stock 205
+    data[0x7339D] = 207  # stage 3 ON  (≈114 °C), stock 209
+    data[0x7339E] = 203  # stage 4 OFF (≈111 °C), stock 205
+    data[0x7339F] = 207  # stage 4 ON  (≈114 °C), stock 209
 
 
 def build(name: str, egr: bool, fan: bool, e2: bool) -> dict[str, object]:

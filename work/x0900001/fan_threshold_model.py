@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline model of the MT35E 2.1 (x0900001) cooling-fan stage-1 temperature thresholds.
+"""Offline model of the MT35E 2.1 (x0900001) cooling-fan stage temperature thresholds.
 
 Recovered from the stock image ``MT35E_2.1_stock_2026-12-31.bin``:
 
@@ -17,21 +17,27 @@ Recovered from the stock image ``MT35E_2.1_stock_2026-12-31.bin``:
     The pair is interpolated from L to H by ``D0000E09`` in 174..194
     (194 = normal warm value).
   - channel B (``D0000C3F``, second temperature channel), table X at CAL
-    ``0xA007B3A8`` (file ``0x733A8``), same interpolation: rising uses the odd
-    bytes, falling the even bytes.
+    ``0xA007B3A8`` (file ``0x733A8``), compared directly (even=off, odd=on);
+    left at stock values as a high-temperature backup channel.
 
-* ``D000112A`` (offset added to the channel-A rising threshold) comes from a
-  call to the table helper at CAL ``0xA007B3C0`` (file ``0x733C0``).  The
-  helper index is at most 10 for any temperature difference (output of
-  ``0xA004CB2E`` is clamped to 0xA00), and the bytes ``0x733C0..0x733CB`` are
-  all zero, so this term is 0 for the whole operating range.
+* ``D000112A`` (offset added to the channel-A rising threshold) is 0: the
+  table helper at CAL ``0xA007B3C0`` (file ``0x733C0``) is indexed at most 10
+  while bytes ``0x733C0..0x733CB`` are zeros.
 
 * Empirical mapping between the raw threshold ``R`` (units of the filtered
-  coolant channel ``D0001578``, ~ (T+40)*4/3 + 1) and the OBD ECT display
-  (``raw[39] - 40``) confirmed by the 2026-12-31 live log:
+  coolant channel ``D0001578``) and the OBD ECT display (``raw[39] - 40``)
+  confirmed by the 2026-12-31 live log:
       display_ect(R) = ((R - 1) * 3) // 4 - 40
   Stock stage-1 pair (199, 203) -> fan OFF at 108 °C, ON at 111 °C
   (raw[39]=148 off, 151 on; 112 °C is reached two samples later).
+
+Patched fan profile in ``x0900001_*fan108_105_480k.bin`` (table H):
+  stage 1: off 195 (105 °C) / on 199 (108 °C)   [stock 199/203 = 108/111]
+  stage 2: off 200 (109 °C) / on 204 (112 °C)   [stock 202/206 = 110/113]
+  stage 3: off 203 (111 °C) / on 207 (114 °C)   [stock 205/209 = 113/116]
+  stage 4: off 203 (111 °C) / on 207 (114 °C)   [stock 205/209 = 113/116]
+This keeps the stock 3 °C hysteresis and shifts the stages down to the
+requested 108/105 °C stage 1 and ~112/114 °C upper speeds (thermostat 105 °C).
 """
 
 from __future__ import annotations
@@ -63,45 +69,40 @@ def ect_display(raw_threshold: int) -> int:
     return ((raw_threshold - 1) * 3) // 4 - 40
 
 
-def stage1_thresholds(data: bytes, e09: int = 194) -> dict[str, object]:
+def stage_thresholds(data: bytes, e09: int = 194) -> list[dict[str, int]]:
     h = pairs(data, H_OFF)
     l = pairs(data, L_OFF)
-    x = pairs(data, X_OFF)
-    # Stage 1 (index 0): rising uses odd byte (bit3=1), falling uses even byte.
-    on_a = interp_threshold(l[0][1], h[0][1], e09)
-    off_a = interp_threshold(l[0][0], h[0][0], e09)
-    # Channel B (D0000C3F) uses table X directly (even byte = off, odd = on).
-    return {
-        "H": h,
-        "L": l,
-        "X": x,
-        "A_on_raw": on_a,
-        "A_off_raw": off_a,
-        "A_on_ect": ect_display(on_a),
-        "A_off_ect": ect_display(off_a),
-        "B_on_raw": x[0][1],
-        "B_off_raw": x[0][0],
-    }
+    out: list[dict[str, int]] = []
+    for i in range(4):
+        on_raw = interp_threshold(l[i][1], h[i][1], e09)
+        off_raw = interp_threshold(l[i][0], h[i][0], e09)
+        out.append(
+            {
+                "stage": i + 1,
+                "on_raw": on_raw,
+                "off_raw": off_raw,
+                "on_ect": ect_display(on_raw),
+                "off_ect": ect_display(off_raw),
+            }
+        )
+    return out
 
 
 def main(argv: list[str]) -> int:
     for name in argv[1:]:
         data = Path(name).read_bytes()
-        res = stage1_thresholds(data)
         print(f"{name}")
-        print(f"  H pairs: {res['H']}")
-        print(f"  L pairs: {res['L']}")
-        print(f"  X pairs: {res['X']}")
-        print(
-            "  channel A stage1: ON raw={} (~{} °C ECT), OFF raw={} (~{} °C ECT)".format(
-                res["A_on_raw"], res["A_on_ect"], res["A_off_raw"], res["A_off_ect"]
-            )
-        )
+        print(f"  H pairs [off, on]: {pairs(data, H_OFF)}")
+        print(f"  L pairs [off, on]: {pairs(data, L_OFF)}")
+        print(f"  X pairs [off, on]: {pairs(data, X_OFF)}")
         for e09 in (174, 184, 194):
-            r = stage1_thresholds(data, e09)
+            st = stage_thresholds(data, e09)
             print(
-                f"    E09={e09}: ON raw={r['A_on_raw']} ({r['A_on_ect']} °C), "
-                f"OFF raw={r['A_off_raw']} ({r['A_off_ect']} °C)"
+                f"  E09={e09}: "
+                + ", ".join(
+                    f"S{s['stage']} ON {s['on_ect']}°C({s['on_raw']})/OFF {s['off_ect']}°C({s['off_raw']})"
+                    for s in st
+                )
             )
     return 0
 

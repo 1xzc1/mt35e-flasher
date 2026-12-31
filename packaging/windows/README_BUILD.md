@@ -1,7 +1,7 @@
 # Сборка портативного Windows-пакета MT35E Flasher
 
 Пакет: `dist/windows/MT35E-Flasher-Windows-Portable.zip`
-SHA-256 zip: `8b3a2823ceb0c02b919dfa6313a424055f34da273ba1fc2d849eebd8a06278ca`
+SHA-256 zip: `11ad959d717100578c68299dc475e428afb444f70376a47cd07b3312805a8978`
 
 ## Что внутри
 - `MT35E-Flasher-Windows/`
