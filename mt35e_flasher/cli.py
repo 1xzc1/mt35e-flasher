@@ -1,0 +1,1238 @@
+"""Command-line interface for MT35E Flasher."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import logging
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator, Sequence
+
+from . import __version__
+from . import constants as c
+from .chipsoft import ChipSoftDevice
+from .firmware import (
+    FirmwareError,
+    FirmwareImage,
+    firmware_warnings,
+    format_size,
+    load_firmware,
+    parse_int,
+    parse_size,
+)
+from .kwp import (
+    KwpClient,
+    KwpError,
+    NegativeResponseError,
+    NoResponseError,
+    format_hex,
+)
+from .live import (
+    LIVE_CLI_TABLE_HEADER,
+    LIVE_CSV_HEADER,
+    LIVE_LOCAL_ID,
+    format_live_table_line,
+    read_live_frame,
+)
+from .mt35e import (
+    MT35E_BASE_CANDIDATES,
+    MT35E_DEFAULT_SHOPCODE,
+    MT35E_FLASH_SIZE,
+    MT35E_CAL_CHECKSUM_MARKER,
+    MT35E_CAL_CHECKSUM_MARKER_OFFSET,
+    MT35E_CAL_CHECKSUM_OFFSET,
+    MT35E_KLINE_BAUD,
+    MT35E_PROG_BASE,
+    MT35E_PROG_BLOCKS,
+    MT35E_PROG_BLOCK_SIZE,
+    MT35E_PROG_SIZE,
+    MT35E_SOURCE,
+    MT35E_TARGET,
+    FlashError,
+    IdentificationResult,
+    format_probe,
+    identify_ecu,
+    mt35e_calibration_checksum,
+    mt35e_calibration_marker,
+    mt35e_fix_calibration_checksum,
+    mt35e_image_checksum,
+    mt35e_program_flash,
+    mt35e_read_flash,
+    mt35e_stored_calibration_checksum,
+    mt35e_unlock,
+    probe_read_services,
+    read_dtc_auto,
+    read_flash,
+    run_pre_steps,
+    write_flash_download,
+    write_flash_wma,
+)
+from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
+from .transport import AdapterError, TransportError, discover_ports
+
+log = logging.getLogger("mt35e.cli")
+
+EPILOG = """\
+Примеры:
+  python -m mt35e_flasher ports
+  python -m mt35e_flasher info --sim
+  python -m mt35e_flasher probe --port /dev/cu.usbmodemXXXX --log logs/session.log
+  python -m mt35e_flasher read -o stock.bin --port COM5 --log logs/read.log
+  python -m mt35e_flasher verify stock.bin --port COM5
+  python -m mt35e_flasher write mod.bin --port COM5 --backup backup.bin \\
+      --experimental-write --no-verify
+  python -m mt35e_flasher gui
+"""
+
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+class ConsoleFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        msg = record.getMessage()
+        if record.levelno >= logging.WARNING:
+            return f"{record.levelname}: {msg}"
+        return msg
+
+
+class ProgressPrinter:
+    """Simple throttled progress bar writing to stderr."""
+
+    def __init__(self, label: str = "Прогресс", stream=None, min_interval: float = 0.1) -> None:
+        self.label = label
+        self.stream = stream or sys.stderr
+        self.min_interval = min_interval
+        self._last_t = 0.0
+        self._last_line_len = 0
+        self._finished = False
+        self._enabled = hasattr(self.stream, "isatty") and bool(getattr(self.stream, "isatty", lambda: False)())
+
+    def __call__(self, done: int, total: int) -> None:
+        if self._finished:
+            return
+        now = time.monotonic()
+        final = done >= total
+        if not final and now - self._last_t < self.min_interval:
+            return
+        self._last_t = now
+        pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)
+        width = 28
+        filled = int(width * pct / 100.0)
+        bar = "#" * filled + "-" * (width - filled)
+        text = f"{self.label}: [{bar}] {pct:5.1f}%  {format_size(done)} / {format_size(total)}"
+        if self._enabled:
+            pad = max(0, self._last_line_len - len(text))
+            self.stream.write("\r" + text + " " * pad)
+            self.stream.flush()
+            self._last_line_len = len(text)
+        else:
+            self.stream.write(text + "\n")
+            self.stream.flush()
+        if final:
+            if self._enabled:
+                self.stream.write("\n")
+            self.stream.flush()
+            self._finished = True
+
+    def finish(self) -> None:
+        if not self._finished:
+            if self._enabled:
+                self.stream.write("\n")
+            self.stream.flush()
+            self._finished = True
+
+
+def _print_adapter_header(session: EcuSession) -> None:
+    print(f"Адаптер : {session.device.summary()}")
+    if session.simulated:
+        print("Режим   : СИМУЛЯТОР (железо не используется)")
+    else:
+        print(f"Порт    : {session.port_name}")
+    try:
+        mv, warn = check_battery(session.device)
+        if mv:
+            print(f"Питание : {mv / 1000.0:.2f} В" + (f"  (!) {warn}" if warn else ""))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Питание : не измерено ({exc})")
+    print(f"K-line  : ISO 14230, {MT35E_KLINE_BAUD} бод, target={MT35E_TARGET:#04x}, source={MT35E_SOURCE:#04x}")
+    if session.client.last_key_bytes:
+        print(f"StartCommunication: OK, key bytes {format_hex(session.client.last_key_bytes)}")
+    else:
+        print("StartCommunication: OK")
+
+
+def _print_ident(ident: IdentificationResult) -> None:
+    print("Идентификация ЭБУ (0x1A):")
+    for line in ident.lines():
+        print(line)
+    if ident.vin:
+        print(f"  VIN: {ident.vin}")
+    if ident.values:
+        print(
+            "  Похоже на MT35E/Delphi: "
+            + ("да" if ident.looks_like_mt35e else "не подтверждено (проверьте вручную)")
+        )
+
+
+# ---------------------------------------------------------------------------
+# Session helpers
+# ---------------------------------------------------------------------------
+def add_conn_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("подключение")
+    g.add_argument("--sim", action="store_true", help="работать со встроенным симулятором (без адаптера)")
+    g.add_argument(
+        "--transport",
+        choices=("auto", "native", "j2534"),
+        default="auto",
+        help="auto: J2534 DLL на Windows (если установлена), иначе нативный USB CDC; native: USB CDC; j2534: DLL",
+    )
+    g.add_argument("--dll", metavar="FILE", help="путь к J2534 DLL (по умолчанию — поиск CHIPSOFT DLL в реестре Windows)")
+    g.add_argument("--port", help="COM-порт или /dev/cu.usbmodem* для нативного режима (по умолчанию — автопоиск)")
+    g.add_argument("--baud", type=parse_int, default=MT35E_KLINE_BAUD, help="скорость K-line (по умолчанию 10400)")
+    g.add_argument("--init", choices=("fast", "five", "none"), default="fast", help="тип инициализации K-line")
+    g.add_argument("--five-addr", type=parse_int, default=0x33, help="адрес для 5-бодной инициализации (0x33)")
+    g.add_argument("--target", type=parse_int, default=MT35E_TARGET, help="адрес ЭБУ (по умолчанию 0x11)")
+    g.add_argument("--source", type=parse_int, default=MT35E_SOURCE, help="адрес тестера (по умолчанию 0xF1)")
+    g.add_argument("--timeout-ms", type=int, default=1500, help="таймаут ответа ЭБУ, мс (1500)")
+    g.add_argument("--init-timeout-ms", type=int, default=6000, help="таймаут инициализации, мс (6000)")
+    g.add_argument("--p1-max", type=int, default=40, help="J2534 P1_MAX в единицах 0.5 мс (40 = 20 мс)")
+    g.add_argument("--no-kline-only", action="store_true", help="не выставлять флаг ISO9141_K_LINE_ONLY")
+    g.add_argument("--skip-firmware-check", action="store_true", help="не проверять версию прошивки адаптера")
+    g.add_argument("--log", metavar="FILE", help="файл полного лога обмена (DEBUG)")
+    g.add_argument("-v", "--verbose", action="count", default=0, help="подробный вывод в консоль (-v, -vv)")
+
+
+def add_read_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--size", default="512K", help="сколько байт читать (512K, 1M, 0x80000); по умолчанию 512K")
+    p.add_argument("--alfid", type=parse_int, default=0x44,
+                   help="AddressAndLengthFormatIdentifier (0x44 = 4 байта адреса + 4 байта размера)")
+    p.add_argument("--address", type=parse_int, help="базовый адрес flash (по умолчанию — перебор кандидатов)")
+    p.add_argument("--method", choices=("auto", "upload", "rba"), default="auto", help="сервис чтения")
+    p.add_argument("--chunk-size", type=int, default=60, help="размер блока для 0x23 (по умолчанию 60)")
+    p.add_argument("--pre", action="append", default=[], metavar="HEX|sleep:MS",
+                   help="шаг перед чтением: hex-запрос KWP2000 (например, '10 86') или sleep:500 (можно повторять)")
+
+
+@contextmanager
+def connected(args: argparse.Namespace, *, quiet_header: bool = False) -> Iterator[EcuSession]:
+    if args.sim:
+        session = open_sim(
+            init=args.init,
+            five_baud_address=args.five_addr,
+            request_timeout_ms=args.timeout_ms,
+            p1_max=args.p1_max,
+        )
+    elif resolve_transport(getattr(args, "transport", "auto"), getattr(args, "dll", None)) == "j2534":
+        session = open_j2534(
+            getattr(args, "dll", None),
+            baud=args.baud,
+            k_line_only=not args.no_kline_only,
+            target=args.target,
+            source=args.source,
+            init=args.init,
+            five_baud_address=args.five_addr,
+            init_timeout_ms=args.init_timeout_ms,
+            request_timeout_ms=args.timeout_ms,
+            p1_max=args.p1_max,
+        )
+    else:
+        session = open_native(
+            args.port,
+            baud=args.baud,
+            k_line_only=not args.no_kline_only,
+            target=args.target,
+            source=args.source,
+            init=args.init,
+            five_baud_address=args.five_addr,
+            init_timeout_ms=args.init_timeout_ms,
+            request_timeout_ms=args.timeout_ms,
+            check_firmware=not args.skip_firmware_check,
+            p1_max=args.p1_max,
+        )
+    try:
+        if not quiet_header:
+            _print_adapter_header(session)
+        yield session
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+def setup_logging(args: argparse.Namespace) -> Path | None:
+    root = logging.getLogger("mt35e")
+    root.setLevel(logging.DEBUG)
+    for h in list(root.handlers):
+        root.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
+    root.propagate = False
+    console = logging.StreamHandler(sys.stderr)
+    if args.verbose >= 2:
+        console.setLevel(logging.DEBUG)
+    elif args.verbose == 1:
+        console.setLevel(logging.INFO)
+    else:
+        console.setLevel(logging.WARNING)
+    console.setFormatter(ConsoleFormatter())
+    root.addHandler(console)
+
+    log_path: Path | None = Path(args.log).expanduser() if getattr(args, "log", None) else None
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = logging.FileHandler(log_path, encoding="utf-8")
+            fh.setLevel(logging.DEBUG)
+            fh.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
+            )
+            root.addHandler(fh)
+        except OSError as exc:
+            print(f"WARNING: не удалось открыть лог {log_path}: {exc}", file=sys.stderr)
+            log_path = None
+    return log_path
+
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+def cmd_ports(args: argparse.Namespace) -> int:
+    ports = discover_ports()
+    if not ports:
+        print("Последовательные порты не найдены.")
+        try:
+            import serial  # noqa: F401
+        except ImportError:
+            print("Установлен ли pyserial?  python -m pip install pyserial")
+        print("Подключите адаптер CHIPSOFT J2534 Pro по USB и проверьте, что он в режиме J2534.")
+        return 1
+    print("Найденные порты ( * — CHIPSOFT J2534, VID 0483:PID 5740):")
+    for p in ports:
+        extra = f"  [VID {p.vid:04x}:PID {p.pid:04x}]" if p.vid is not None else ""
+        print(f"  {p.label()}{extra}")
+    if not any(p.is_chipsoft for p in ports):
+        print("\nCHIPSOFT-адаптер не опознан автоматически. Если это он, укажите его порт через --port.")
+    return 0
+
+
+def _connect_for_info(args: argparse.Namespace) -> int:
+    with connected(args) as s:
+        try:
+            sn = s.device.serial_number()
+            print(f"Серийный номер адаптера: {format_hex(sn)}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Серийный номер: не прочитан ({exc})")
+        ident = identify_ecu(s.client)
+        print()
+        _print_ident(ident)
+        print()
+        try:
+            dtcs, variant = read_dtc_auto(s.client)
+            if dtcs:
+                print(f"Коды неисправностей ({len(dtcs)}, вариант {variant[0]:#04x}/{variant[1]:#06x}):")
+                for d in dtcs:
+                    print(f"  {d.code_text}  status={d.status:#04x}")
+            else:
+                print("Коды неисправностей: нет")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Коды неисправностей: не прочитаны ({exc})")
+    return 0
+
+
+def cmd_ident(args: argparse.Namespace) -> int:
+    with connected(args) as s:
+        ids = None
+        if args.ids:
+            lo_s, hi_s = args.ids.split("-", 1) if "-" in args.ids else (args.ids, args.ids)
+            # Identifier types are customarily written in hex (80-9F).
+            lo = int(lo_s, 16) if not lo_s.lower().startswith("0x") else int(lo_s, 0)
+            hi = int(hi_s, 16) if not hi_s.lower().startswith("0x") else int(hi_s, 0)
+            ids = range(lo, hi + 1)
+        ident = identify_ecu(s.client, ids=ids)
+        _print_ident(ident)
+    return 0 if ident.values else 1
+
+
+def cmd_dtc(args: argparse.Namespace) -> int:
+    with connected(args) as s:
+        if args.action == "read":
+            dtcs, variant = read_dtc_auto(s.client)
+            print(f"Вариант запроса: status={variant[0]:#04x}, group={variant[1]:#06x}")
+            if not dtcs:
+                print("Коды неисправностей отсутствуют.")
+            for d in dtcs:
+                print(f"  {d.code_text}  status={d.status:#04x}")
+            return 0
+        # clear
+        try:
+            before, _ = read_dtc_auto(s.client)
+            print(f"До очистки: {', '.join(d.code_text for d in before) if before else 'нет кодов'}")
+        except Exception:  # noqa: BLE001
+            pass
+        resp = s.client.clear_dtc()
+        print(f"ClearDiagnosticInformation: {format_hex(resp)}")
+        try:
+            after, _ = read_dtc_auto(s.client)
+            print(f"После очистки: {', '.join(d.code_text for d in after) if after else 'нет кодов'}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Повторное чтение не удалось: {exc}")
+        return 0
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    interval = float(args.interval)
+    if interval < 0:
+        print("Ошибка: --interval не может быть отрицательным", file=sys.stderr)
+        return 2
+    count = int(args.count)
+    if count < 0:
+        print("Ошибка: --count не может быть отрицательным", file=sys.stderr)
+        return 2
+    csv_path = Path(args.csv).expanduser() if args.csv else None
+    csv_file = None
+    writer = None
+    samples = 0
+    errors = 0
+    started = time.monotonic()
+    try:
+        with connected(args) as s:
+            print(
+                "Live данные: KWP 21 01 (ReadDataByLocalIdentifier), только чтение; "
+                f"интервал {interval:.2f} с" + (f"; CSV: {csv_path}" if csv_path else "")
+            )
+            print(LIVE_CLI_TABLE_HEADER)
+            if csv_path is not None:
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                csv_file = csv_path.open("w", newline="", encoding="utf-8")
+                writer = csv.writer(csv_file)
+                writer.writerow(LIVE_CSV_HEADER)
+            try:
+                while count == 0 or samples < count:
+                    tick = time.monotonic()
+                    wall = time.time()
+                    elapsed = tick - started
+                    try:
+                        frame = read_live_frame(s.client, LIVE_LOCAL_ID)
+                    except Exception as exc:  # noqa: BLE001
+                        errors += 1
+                        print(f"Ошибка опроса 21 01: {exc}", file=sys.stderr)
+                        if count and samples + errors >= count:
+                            break
+                    else:
+                        samples += 1
+                        print(format_live_table_line(frame, wall_time=wall), flush=True)
+                        if writer is not None:
+                            writer.writerow(frame.csv_row(wall_time=wall, elapsed_s=elapsed))
+                            if csv_file is not None:
+                                csv_file.flush()
+                    if count and samples >= count:
+                        break
+                    wait = interval - (time.monotonic() - tick)
+                    if wait > 0:
+                        time.sleep(wait)
+            except KeyboardInterrupt:
+                print("\nОстановлено пользователем (Ctrl+C).", file=sys.stderr)
+    finally:
+        if csv_file is not None:
+            csv_file.close()
+    elapsed = time.monotonic() - started
+    if errors:
+        print(f"Ошибок опроса: {errors}", file=sys.stderr)
+    extra = f", CSV: {csv_path}" if csv_path is not None else ""
+    print(
+        f"[OK] Live данные: {samples} сэмплов за {elapsed:.1f} с (21 {LIVE_LOCAL_ID:02X}, только чтение){extra} — выполнено"
+    )
+    return 0 if samples > 0 else 1
+
+
+def cmd_raw(args: argparse.Namespace) -> int:
+    text = args.hex.replace(" ", "").replace(",", "").replace("0x", "")
+    try:
+        req = bytes.fromhex(text)
+    except ValueError as exc:
+        print(f"Ошибка: некорректный hex '{args.hex}': {exc}", file=sys.stderr)
+        return 2
+    if not req:
+        print("Ошибка: пустой запрос", file=sys.stderr)
+        return 2
+    with connected(args) as s:
+        resp = s.client.send_raw(
+            req,
+            timeout_ms=args.timeout_ms,
+            expect_response=not args.no_response,
+        )
+        if resp is None:
+            print("(ответ не запрашивался)")
+            return 0
+        print(f"Ответ: {format_hex(resp)}")
+        if len(resp) >= 3 and resp[0] == 0x7F:
+            from .kwp import NRC_DESCRIPTIONS
+
+            print(
+                f"Отрицательный ответ: SID {resp[1]:#04x}, NRC {resp[2]:#04x} "
+                f"({NRC_DESCRIPTIONS.get(resp[2], 'unknown')})"
+            )
+            return 1
+        return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    with connected(args) as s:
+        ident = identify_ecu(s.client)
+        _print_ident(ident)
+        print()
+        print(f"Безопасное зондирование (только чтение), длина {args.length} байт:")
+        bases = [parse_int(b) for b in args.bases.split(",")] if args.bases else list(MT35E_BASE_CANDIDATES)
+        items = probe_read_services(s.client, bases=bases, length=args.length, try_sessions=args.sessions)
+        print(format_probe(items))
+        read_ok = any(it.ok and ("ReadMemory" in it.name or "RequestUpload" in it.name) for it in items)
+        print()
+        if read_ok:
+            print("Вывод: минимум один стандартный сервис чтения работает — можно пробовать команду read.")
+        else:
+            print(
+                "Вывод: стандартные KWP2000 сервисы чтения недоступны.\n"
+                "Для чтения/записи MT35E 2.1 нужна проприетарная последовательность; см. README."
+            )
+        print("Сохраните полный лог (--log file) и покажите его разработчику для уточнения профиля.")
+    return 0
+
+
+def _read_and_report(s: EcuSession, args: argparse.Namespace, *, label: str = "Чтение FLASH") -> tuple[FirmwareImage, object]:
+    size = parse_size(args.size)
+    prog = ProgressPrinter(label)
+    result = read_flash(
+        s.client,
+        size=size,
+        base=args.address,
+        method=args.method,
+        alfid=args.alfid,
+        chunk_size=args.chunk_size,
+        progress=prog,
+    )
+    prog.finish()
+    img = FirmwareImage(data=result.data)
+    print(
+        f"Прочитано: {format_size(len(result.data))}, метод={result.method}, "
+        f"база={result.base:#010x}, время={result.elapsed_s:.1f} с"
+    )
+    print(f"SHA-256 : {img.sha256}")
+    for w in firmware_warnings(img):
+        print(f"WARNING: {w}")
+    return img, result
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    out = Path(args.output).expanduser()
+    if out.exists() and not args.overwrite:
+        print(f"Ошибка: файл {out} уже существует (используйте --overwrite или другое имя).", file=sys.stderr)
+        return 2
+    with connected(args) as s:
+        run_pre_steps(s.client, args.pre)
+        img, _result = _read_and_report(s, args)
+        target = img.write_atomic(out)
+        print(f"Сохранено: {target}")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    img = load_firmware(args.firmware)
+    print(f"Эталон : {args.firmware} — {format_size(img.size)}, SHA-256 {img.sha256}")
+    for w in firmware_warnings(img):
+        print(f"WARNING: {w}")
+    if args.size == "512K":
+        args.size = str(img.size)
+    with connected(args) as s:
+        run_pre_steps(s.client, args.pre)
+        read_img, _ = _read_and_report(s, args, label="Чтение для сверки")
+    diffs = img.compare(read_img)
+    if img.size != read_img.size:
+        print(f"РАЗМЕР НЕ СОВПАДАЕТ: файл {format_size(img.size)}, прочитано {format_size(read_img.size)}")
+    if not diffs:
+        print("РЕЗУЛЬТАТ: содержимое совпадает побайтно. OK")
+        return 0
+    total = sum(e - s for s, e, _a, _b in diffs)
+    print(f"РЕЗУЛЬТАТ: ОБНАРУЖЕНЫ РАЗЛИЧИЯ: {len(diffs)} диапазон(ов), {total} байт")
+    for start, end, va, vb in diffs[:10]:
+        print(f"  {start:#08x}..{end - 1:#08x} ({end - start} байт): файл {va:#04x}, ЭБУ {vb:#04x}")
+    if len(diffs) > 10:
+        print(f"  ... и ещё {len(diffs) - 10} диапазон(ов)")
+    return 1
+
+
+def cmd_write(args: argparse.Namespace) -> int:
+    img = load_firmware(args.firmware)
+    print(f"Прошивка: {args.firmware} — {format_size(img.size)}, SHA-256 {img.sha256}")
+    for w in firmware_warnings(img):
+        print(f"WARNING: {w}")
+    if img.size > 1024 * 1024:
+        print("Ошибка: образ больше 1 МиБ — это больше ёмкости AM29BL802CB.", file=sys.stderr)
+        return 2
+
+    real = not args.sim
+    if real:
+        if not args.experimental_write:
+            print(
+                "ЗАПИСЬ НА РЕАЛЬНЫЙ ЭБУ ЗАБЛОКИРОВАНА.\n"
+                "Штатная последовательность записи MT35E 2.1 не документирована; запись через\n"
+                "стандартные KWP2000-сервисы — эксперимент с риском «увала» блока.\n"
+                "Если вы понимаете риск и сделали резервную копию, добавьте --experimental-write.",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.backup:
+            print(
+                "Ошибка: для записи на реальный ЭБУ обязателен --backup FILE.\n"
+                "Перед записью программа сама прочитает и сохранит текущий FLASH; если чтение\n"
+                "не удастся, запись будет отменена (без резервной копии писать нельзя).",
+                file=sys.stderr,
+            )
+            return 2
+        if img.size != MT35E_FLASH_SIZE and not args.allow_size_mismatch:
+            print(
+                f"Ошибка: размер прошивки {format_size(img.size)} не равен {format_size(MT35E_FLASH_SIZE)}.\n"
+                "Для нестандартного размера добавьте --allow-size-mismatch (на свой риск).",
+                file=sys.stderr,
+            )
+            return 2
+
+    with connected(args) as s:
+        ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x87, 0x88, 0x89, 0x90))
+        if ident.values:
+            print("Идентификация:", "; ".join(
+                f"{i:02X}={ident.values[i]!r}" for i in sorted(ident.values)
+            ))
+        # Backup first: mandatory for real ECU, optional (by path) in sim.
+        write_base = args.address
+        if args.backup or real:
+            backup_path = Path(args.backup).expanduser()
+            if backup_path.exists() and not args.overwrite_backup:
+                print(f"Ошибка: файл резервной копии {backup_path} уже существует (--overwrite-backup).", file=sys.stderr)
+                return 2
+            print("Читаю резервную копию FLASH перед записью (поток: upload/0x23, перебор баз) ...")
+            prog = ProgressPrinter("Резервная копия")
+            try:
+                backup = read_flash(
+                    s.client,
+                    size=MT35E_FLASH_SIZE,
+                    method="auto",
+                    alfid=args.alfid,
+                    progress=prog,
+                )
+            except Exception as exc:  # noqa: BLE001
+                prog.finish()
+                print(
+                    "Ошибка: не удалось прочитать резервную копию — запись отменена.\n"
+                    f"Причина: {exc}",
+                    file=sys.stderr,
+                )
+                return 3
+            prog.finish()
+            bimg = FirmwareImage(data=backup.data)
+            bimg.write_atomic(backup_path)
+            print(
+                f"Резервная копия сохранена: {backup_path} "
+                f"({format_size(len(backup.data))}, база {backup.base:#010x}, метод {backup.method})"
+            )
+            if write_base is None:
+                write_base = backup.base
+        if write_base is None:
+            write_base = MT35E_BASE_CANDIDATES[0]
+
+        if real:
+            mv, warn = check_battery(s.device)
+            if mv and mv < 10_500 and not args.allow_low_voltage:
+                print(
+                    f"Ошибка: напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена "
+                    "(--allow-low-voltage, чтобы проигнорировать).",
+                    file=sys.stderr,
+                )
+                return 2
+            if warn:
+                print(f"WARNING: {warn}")
+            if not ident.looks_like_mt35e and not args.force_ecu:
+                print(
+                    "Ошибка: ЭБУ не опознан как MT35E/Delphi по идентификаторам 1A 80/81/82/90.\n"
+                    "Проверьте подключение/зажигание; для продолжения добавьте --force-ecu (на свой риск).",
+                    file=sys.stderr,
+                )
+                return 2
+
+        print()
+        print("ПЛАН ЗАПИСИ:")
+        print(f"  метод     : {args.method}" + (" (ЭКСПЕРИМЕНТАЛЬНО)" if real else " (симулятор)"))
+        print(f"  адрес     : {write_base:#010x}")
+        print(f"  размер    : {format_size(img.size)}")
+        print(f"  ALFID     : {args.alfid:#04x}")
+        print(f"  pre-steps : {args.pre or '—'}")
+        if args.backup or real:
+            print(f"  backup    : {Path(args.backup).expanduser() if args.backup else '—'}")
+        print(f"  проверка  : {'выполняется после записи' if not args.no_verify else 'ОТКЛЮЧЕНА'}")
+        if real:
+            print()
+            print("!!! ВНИМАНИЕ !!!")
+            print("Запись идёт по НЕПОДТВЕРЖДЁННОЙ для MT35E 2.1 последовательности стандартных")
+            print("сервисов KWP2000. Реальный блок может стереться и не записаться. Лучше")
+            print("проверять на снятом ЭБУ на столе с лабораторным питанием.")
+            if not args.yes:
+                try:
+                    answer = input("Введите WRITE (заглавными), чтобы продолжить: ").strip()
+                except EOFError:
+                    answer = ""
+                if answer != "WRITE":
+                    print("Отменено пользователем.")
+                    return 2
+
+        prog = ProgressPrinter("Запись FLASH")
+        try:
+            if args.method == "download":
+                write_flash_download(
+                    s.client,
+                    write_base,
+                    img.data,
+                    alfid=args.alfid,
+                    pre_steps=args.pre,
+                    post_steps=args.post,
+                    progress=prog,
+                    block_timeout_ms=args.block_timeout_ms,
+                    step_timeout_ms=args.block_timeout_ms,
+                )
+            else:
+                write_flash_wma(
+                    s.client,
+                    write_base,
+                    img.data,
+                    alfid=args.alfid,
+                    chunk_size=args.chunk_size,
+                    pre_steps=args.pre,
+                    post_steps=args.post,
+                    progress=prog,
+                    block_timeout_ms=args.block_timeout_ms,
+                    step_timeout_ms=args.block_timeout_ms,
+                )
+        finally:
+            prog.finish()
+        print("Команда записи завершена без ошибок.")
+
+        if args.no_verify:
+            print("Проверка после записи отключена (--no-verify).")
+            return 0
+        print("Проверяю записанное чтением FLASH ...")
+        try:
+            vprog = ProgressPrinter("Проверка")
+            vres = read_flash(
+                s.client,
+                size=img.size,
+                base=write_base,
+                method="auto",
+                alfid=args.alfid,
+                progress=vprog,
+            )
+            vprog.finish()
+        except Exception as exc:  # noqa: BLE001
+            print(f"Ошибка: запись прошла, но проверить чтением не удалось: {exc}", file=sys.stderr)
+            print("НЕ считайте операцию успешной без проверки!", file=sys.stderr)
+            return 3
+        read_img = FirmwareImage(data=vres.data)
+        diffs = img.compare(read_img)
+        if not diffs and img.size == read_img.size:
+            print("ПРОВЕРКА ПРОЙДЕНА: записанное совпадает с файлом побайтно.")
+            return 0
+        total = sum(e - st for st, e, _a, _b in diffs)
+        print(f"ПРОВЕРКА НЕ ПРОЙДЕНА: {len(diffs)} диапазон(ов), {total} байт различий")
+        for start, end, va, vb in diffs[:10]:
+            print(f"  {start:#08x}..{end - 1:#08x}: файл {va:#04x}, ЭБУ {vb:#04x}")
+        return 1
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    """Safe security-access test: 10 85 + 27 01/02 + 11 01 (no erase/write)."""
+
+    def step(message: str) -> None:
+        print(f"[OK] {message}", flush=True)
+
+    with connected(args) as s:
+        print("Безопасная проверка: 10 85 + 27 01/02, без стирания и записи FLASH.")
+        mt35e_unlock(
+            s.client,
+            reset=not args.no_reset,
+            step=step,
+            timeout_ms=args.step_timeout_ms,
+        )
+        print("[OK] Проверка SecurityAccess завершена успешно.")
+    return 0
+
+
+def cmd_read_mt35e(args: argparse.Namespace) -> int:
+    """Read MT35E 2.1 FLASH via OBD (SPS/GM KWP2000 bare 0x23), read-only."""
+    import hashlib
+    import zlib
+
+    out = Path(args.output).expanduser()
+    if out.exists() and not args.overwrite:
+        print(f"Ошибка: файл {out} уже существует (используйте --overwrite или другое имя).", file=sys.stderr)
+        return 2
+    if args.block_size < 1 or args.block_size > MT35E_PROG_BLOCK_SIZE:
+        print(f"Ошибка: --block-size должен быть 1..{MT35E_PROG_BLOCK_SIZE}.", file=sys.stderr)
+        return 2
+
+    def step(message: str) -> None:
+        print(f"[OK] {message}", flush=True)
+
+    with connected(args) as s:
+        mv, warn = check_battery(s.device)
+        if mv:
+            print(f"Питание : {mv / 1000.0:.2f} В" + (f" ({warn})" if warn else ""))
+        print(
+            f"Чтение FLASH MT35E 2.1 (только чтение): {args.address:#08x}.."
+            f"{args.address + args.size - 1:#08x}, {format_size(args.size)}, "
+            f"блок {args.block_size} байт, метод 23 <addr:3> <size:1> (SPS-диалект)"
+        )
+        prog = ProgressPrinter("Чтение MT35E")
+        try:
+            data = mt35e_read_flash(
+                s.client,
+                base=args.address,
+                size=args.size,
+                block_size=args.block_size,
+                reset=not args.no_reset,
+                step=step,
+                progress=prog,
+                timeout_ms=args.timeout_ms,
+                block_timeout_ms=args.timeout_ms,
+                retries=args.retries,
+            )
+        finally:
+            prog.finish()
+        img = FirmwareImage(data=data)
+        saved = img.write_atomic(out)
+        checksum = mt35e_image_checksum(data)
+        print(f"[OK] Дамп сохранён: {saved} — {format_size(len(data))}")
+        print(f"SHA-256 : {img.sha256}")
+        print(f"MD5     : {hashlib.md5(data).hexdigest()}")
+        print(f"CRC32   : {zlib.crc32(data) & 0xFFFFFFFF:08X}")
+        print(f"sum16   : {checksum:04X}")
+        if args.compare:
+            ref = load_firmware(args.compare)
+            diffs = ref.compare(img)
+            if ref.size == img.size and not diffs:
+                print(f"Сверка с {args.compare}: содержимое совпадает побайтно. OK")
+            else:
+                total = sum(e - st for st, e, _a, _b in diffs)
+                print(
+                    f"Сверка с {args.compare}: РАЗЛИЧИЯ — {len(diffs)} диапазон(ов), "
+                    f"{total} байт (размер файла {ref.size}, прочитано {img.size})"
+                )
+                for start, end, va, vb in diffs[:10]:
+                    print(f"  {start:#08x}..{end - 1:#08x}: эталон {va:#04x}, ЭБУ {vb:#04x}")
+                return 1
+    return 0
+
+
+def cmd_checksum(args: argparse.Namespace) -> int:
+    """Check/recalculate the internal MT35E calibration checksum (local, no ECU)."""
+    img = load_firmware(args.firmware)
+    if img.size != MT35E_PROG_SIZE:
+        print(
+            f"Ошибка: нужен образ MT35E ровно {MT35E_PROG_SIZE} байт (0x78000, 480 КиБ), "
+            f"а файл {args.firmware} — {format_size(img.size)}.",
+            file=sys.stderr,
+        )
+        return 2
+    stored = mt35e_stored_calibration_checksum(img.data)
+    calc = mt35e_calibration_checksum(img.data)
+    checksum_ok = stored == calc
+    marker = mt35e_calibration_marker(img.data)
+    marker_ok = marker == MT35E_CAL_CHECKSUM_MARKER
+    valid = checksum_ok and marker_ok
+    transfer = mt35e_image_checksum(img.data)
+    print(f"Файл     : {args.firmware} — {format_size(img.size)}")
+    print(f"SHA-256  : {img.sha256}")
+    print(
+        f"Поле КС  : смещение {MT35E_CAL_CHECKSUM_OFFSET:#x} "
+        f"(OBD {0xA08000 + MT35E_CAL_CHECKSUM_OFFSET:#x}, TriCore {0xA0008000 + MT35E_CAL_CHECKSUM_OFFSET:#x}), "
+        "2 байта little-endian"
+    )
+    print(f"В файле  : {stored:04X}")
+    print(f"Расчёт   : {calc:04X}  (сумма 16-битных слов LE всего образа, кроме поля КС, mod 65536)")
+    print(f"Маркер   : {marker:#04x}" + ("" if marker_ok else f"  (ожидается {MT35E_CAL_CHECKSUM_MARKER:#04x})"))
+    print(f"31 02    : {transfer:04X}  (sum байт всего образа — контрольная сумма передачи/чтения)")
+    if not marker_ok:
+        print(
+            f"WARNING: байт маркера по смещению {MT35E_CAL_CHECKSUM_MARKER_OFFSET:#x} не равен "
+            f"{MT35E_CAL_CHECKSUM_MARKER:#04x}; формат образа отличается от MT35E 2.1."
+        )
+    if checksum_ok:
+        print("КС       : OK — расчёт совпадает с полем в файле.")
+    else:
+        print(
+            f"КС       : НЕ СОВПАДАЕТ — в файле {stored:04X}, должно быть {calc:04X} "
+            f"(разница {(calc - stored) & 0xFFFF:04X})."
+        )
+    if valid:
+        print("Статус   : OK — внутренняя контрольная сумма и маркер верны.")
+    elif not marker_ok:
+        print("Статус   : НЕВЕРНЫЙ ФОРМАТ — маркер не 0xDC, образ не MT35E 2.1.")
+    else:
+        print("Статус   : НЕ СОВПАДАЕТ — внутренняя контрольная сумма неверна (ЭБУ запишет ошибку).")
+    if not args.fix:
+        return 0 if valid else 1
+    if not args.output:
+        print("Ошибка: для --fix нужен -o/--output FILE (куда записать исправленный образ).", file=sys.stderr)
+        return 2
+    if not marker_ok:
+        print(
+            f"Ошибка: --fix не меняет маркер формата; байт {MT35E_CAL_CHECKSUM_MARKER_OFFSET:#x} = "
+            f"{marker:#04x}, а должен быть {MT35E_CAL_CHECKSUM_MARKER:#04x}. "
+            "Исправьте маркер вручную только если уверены, что это образ MT35E 2.1.",
+            file=sys.stderr,
+        )
+        return 2
+    fixed_data = mt35e_fix_calibration_checksum(img.data)
+    fixed_img = FirmwareImage(data=fixed_data, name=Path(args.output).name)
+    target = fixed_img.write_atomic(args.output)
+    print(
+        f"[OK] Внутренняя КС пересчитана: {stored:04X} → {mt35e_stored_calibration_checksum(fixed_data):04X}; "
+        f"31 02 (sum байт) → {mt35e_image_checksum(fixed_data):04X}; сохранено: {target}"
+    )
+    return 0
+
+
+def cmd_program(args: argparse.Namespace) -> int:
+    img = load_firmware(args.firmware)
+    if img.size != MT35E_PROG_SIZE:
+        print(
+            f"Ошибка: для реальной последовательности MT35E нужен образ {MT35E_PROG_SIZE} байт "
+            f"(480 КиБ, 0x78000), а файл {args.firmware} — {format_size(img.size)}.",
+            file=sys.stderr,
+        )
+        return 2
+    checksum = mt35e_image_checksum(img.data)
+    print(f"Прошивка : {args.firmware} — {format_size(img.size)}, SHA-256 {img.sha256}")
+    print(f"Адрес    : 0xA08000..0xA7FFFF, блок 250 байт, блоков {MT35E_PROG_BLOCKS}")
+    print(f"Контрольная сумма образа (sum16): {checksum:04X}")
+    real = not args.sim
+    if real:
+        if not args.allow_real_write:
+            print(
+                "ЗАПИСЬ НА РЕАЛЬНЫЙ ЭБУ ЗАБЛОКИРОВАНА.\n"
+                "Используется подтверждённая последовательность SPS (стирание 31 01 + запись 491520 байт).\n"
+                "Перед записью сохраните резервную копию (у нас есть стоковый образ x0900001.bin1.dec).\n"
+                "Если вы понимаете риск и питание стабильно, добавьте --allow-real-write.",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.yes:
+            try:
+                answer = input("Введите PROGRAM (заглавными), чтобы начать запись: ").strip()
+            except EOFError:
+                answer = ""
+            if answer != "PROGRAM":
+                print("Отменено пользователем.")
+                return 2
+
+    def step(message: str) -> None:
+        print(f"[OK] {message}", flush=True)
+
+    with connected(args) as s:
+        if real:
+            ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x90))
+            _print_ident(ident)
+            if not ident.looks_like_mt35e and not args.force_ecu:
+                print(
+                    "Ошибка: ЭБУ не опознан как MT35E/Delphi (добавьте --force-ecu, если уверены).",
+                    file=sys.stderr,
+                )
+                return 2
+            mv, warn = check_battery(s.device)
+            if warn:
+                print(f"WARNING: {warn}")
+            if mv and mv < 10_500 and not args.allow_low_voltage:
+                print(
+                    f"Ошибка: напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена "
+                    "(--allow-low-voltage, чтобы проигнорировать).",
+                    file=sys.stderr,
+                )
+                return 2
+
+        prog = ProgressPrinter("Запись MT35E") if not args.sim else None
+        try:
+            result = mt35e_program_flash(
+                s.client,
+                img.data,
+                vin=args.vin,
+                shopcode=args.shopcode,
+                prog_date=args.prog_date,
+                progress=prog,
+                step=step,
+                block_timeout_ms=args.block_timeout_ms,
+                step_timeout_ms=args.step_timeout_ms,
+                reset_delay_s=0.0 if args.sim else args.reset_delay_ms / 1000.0,
+            )
+        finally:
+            if prog is not None:
+                prog.finish()
+        print(f"[OK] Программирование MT35E завершено: {result.summary()}")
+    return 0
+
+
+def cmd_terminal(args: argparse.Namespace) -> int:
+    with connected(args) as s:
+        print("Интерактивный KWP2000-терминал. Вводите hex-запрос (например: 1A 90).")
+        print("Команды: :q — выход, :tp — TesterPresent, :help — справка.")
+        while True:
+            try:
+                line = input("KWP> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            low = line.lower()
+            if low in (":q", ":quit", "quit", "exit", ":exit"):
+                break
+            if low in (":h", ":help", "help", "?"):
+                print("  <hex>  — отправить запрос KWP2000 и показать ответ, например: 1A 90")
+                print("  :tp    — TesterPresent (3E)")
+                print("  :q     — выход")
+                continue
+            try:
+                if low == ":tp":
+                    resp = s.client.tester_present()
+                else:
+                    req = bytes.fromhex(line.replace(" ", "").replace(",", "").replace("0x", ""))
+                    resp = s.client.request(req)
+                print(f"RX: {format_hex(resp)}")
+            except NegativeResponseError as exc:
+                print(f"Отрицательный ответ: {exc}")
+            except (KwpError, TransportError) as exc:
+                print(f"Ошибка: {exc}")
+    return 0
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    try:
+        from .gui import run_gui
+    except Exception as exc:  # noqa: BLE001
+        print(f"Не удалось загрузить GUI (Tkinter): {exc}", file=sys.stderr)
+        return 2
+    return run_gui(
+        sim=bool(getattr(args, "sim", False)),
+        port=getattr(args, "port", None),
+        initial_tab=getattr(args, "tab", None),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mt35e-flasher",
+        description="MT35E Flasher — K-line (KWP2000) загрузчик/диагностика для Delphi MT35E 2.1 "
+        "(Opel Meriva A) через адаптер CHIPSOFT J2534 Pro.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="КОМАНДА")
+
+    p = sub.add_parser("ports", help="список последовательных портов и поиск CHIPSOFT")
+    p.set_defaults(func=cmd_ports, log=None, verbose=0)
+
+    p = sub.add_parser("gui", help="запустить графический интерфейс (Tkinter)")
+    p.add_argument("--sim", action="store_true", help="стартовать с подключённым симулятором")
+    p.add_argument("--port", help="порт адаптера")
+    p.add_argument(
+        "--tab",
+        choices=("ecu", "live", "mt35e", "flash", "log"),
+        help="вкладка при запуске (по умолчанию ecu; live — Live данные)",
+    )
+    p.set_defaults(func=cmd_gui, log=None, verbose=0)
+
+    p = sub.add_parser("info", parents=[], help="адаптер, идентификация ЭБУ, коды неисправностей")
+    add_conn_args(p)
+    p.set_defaults(func=cmd_info_entry)
+
+    p = sub.add_parser("ident", help="идентификация ЭБУ (ReadEcuIdentification 0x1A)")
+    add_conn_args(p)
+    p.add_argument("--ids", help="диапазон ID, например 80-9F (по умолчанию весь)")
+    p.set_defaults(func=cmd_ident)
+
+    p = sub.add_parser("dtc", help="чтение/очистка кодов неисправностей")
+    add_conn_args(p)
+    p.add_argument("action", choices=("read", "clear"), nargs="?", default="read")
+    p.set_defaults(func=cmd_dtc)
+
+    p = sub.add_parser(
+        "live",
+        help="Live данные (KWP 21 01, только чтение): ECT, IAT, MAP, RPM, TPS и др., опрос/CSV",
+    )
+    add_conn_args(p)
+    p.add_argument("--interval", type=float, default=0.5, help="интервал опроса, с (0.5)")
+    p.add_argument("--count", type=int, default=0, help="сколько сэмплов снять (0 = до Ctrl+C)")
+    p.add_argument("--csv", metavar="FILE", help="сохранять сэмплы и сырые кадры в CSV")
+    p.set_defaults(func=cmd_live)
+
+    p = sub.add_parser("raw", help="отправить произвольный KWP2000-запрос (hex)")
+    add_conn_args(p)
+    p.add_argument("hex", help='запрос в hex, например "1A 90"')
+    p.add_argument("--no-response", action="store_true", help="не ждать ответа")
+    p.set_defaults(func=cmd_raw)
+
+    p = sub.add_parser("probe", help="безопасно проверить стандартные сервисы чтения (без записи)")
+    add_conn_args(p)
+    p.add_argument("--length", type=int, default=16, help="сколько байт читать в пробе (16)")
+    p.add_argument("--bases", help="список базовых адресов через запятую (по умолчанию кандидаты MT35E)")
+    p.add_argument("--sessions", action="store_true",
+                   help="дополнительно проверить сессии 10 85/86/87/89 и сервисы чтения в них (без записи)")
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("read", help="прочитать FLASH/область памяти в .bin (экспериментально)")
+    add_conn_args(p)
+    add_read_args(p)
+    p.add_argument("-o", "--output", required=True, help="куда сохранить .bin")
+    p.add_argument("--overwrite", action="store_true", help="перезаписать существующий файл")
+    p.set_defaults(func=cmd_read)
+
+    p = sub.add_parser("verify", help="прочитать FLASH и сравнить с файлом")
+    add_conn_args(p)
+    add_read_args(p)
+    p.add_argument("firmware", help="эталонный .bin/.hex")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("write", help="записать прошивку (ЭКСПЕРИМЕНТАЛЬНО, только с бэкапом)")
+    add_conn_args(p)
+    p.add_argument("firmware", help="файл прошивки .bin/.hex")
+    p.add_argument("--address", type=parse_int, help="адрес записи (по умолчанию — база из резервной копии)")
+    p.add_argument("--method", choices=("download", "wma"), default="download",
+                   help="download = 0x34/0x36/0x37 (по умолчанию), wma = 0x3D")
+    p.add_argument("--alfid", type=parse_int, default=0x44,
+                   help="AddressAndLengthFormatIdentifier (0x44 = 4 байта адреса + 4 байта размера)")
+    p.add_argument("--chunk-size", type=int, default=48, help="блок для метода wma (48)")
+    p.add_argument("--pre", action="append", default=[], metavar="HEX|sleep:MS",
+                   help="шаг перед записью: hex-запрос KWP2000 или sleep:500 (можно повторять)")
+    p.add_argument("--post", action="append", default=[], metavar="HEX|sleep:MS",
+                   help="шаг после записи (можно повторять)")
+    p.add_argument("--backup", metavar="FILE", help="файл резервной копии (обязателен для реального ЭБУ)")
+    p.add_argument("--overwrite-backup", action="store_true", help="перезаписать существующую резервную копию")
+    p.add_argument("--block-timeout-ms", type=int, default=5000, help="таймаут блока/шага, мс (5000)")
+    p.add_argument("--no-verify", action="store_true", help="не проверять запись чтением")
+    p.add_argument("--experimental-write", action="store_true",
+                   help="разрешить запись на реальный ЭБУ (осознанный риск)")
+    p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение WRITE")
+    p.add_argument("--allow-low-voltage", action="store_true", help="не блокировать запись при U < 10.5 В")
+    p.add_argument("--allow-size-mismatch", action="store_true", help="разрешить образ не 512 КиБ")
+    p.add_argument("--force-ecu", action="store_true", help="писать, даже если ЭБУ не опознан как MT35E")
+    p.set_defaults(func=cmd_write)
+
+    p = sub.add_parser(
+        "unlock",
+        help="безопасно проверить SecurityAccess (10 85 + 27 01/02 + сброс 11 01), без записи",
+    )
+    add_conn_args(p)
+    p.add_argument("--no-reset", action="store_true", help="не делать сброс 11 01 после проверки")
+    p.add_argument("--step-timeout-ms", type=int, default=5000, help="таймаут шага, мс (5000)")
+    p.set_defaults(func=cmd_unlock)
+
+    p = sub.add_parser(
+        "read-mt35e",
+        help="прочитать FLASH MT35E 2.1 (491520 байт) через OBD: 23 <addr:3> <size:1> (SPS-диалект), только чтение",
+    )
+    add_conn_args(p)
+    p.add_argument("-o", "--output", required=True, help="куда сохранить дамп (.bin)")
+    p.add_argument("--address", type=parse_int, default=MT35E_PROG_BASE, help=f"адрес начала (по умолчанию {MT35E_PROG_BASE:#x})")
+    p.add_argument("--size", type=parse_int, default=MT35E_PROG_SIZE, help=f"размер, байт (по умолчанию {MT35E_PROG_SIZE})")
+    p.add_argument("--block-size", type=int, default=MT35E_PROG_BLOCK_SIZE, help=f"блок чтения 1..{MT35E_PROG_BLOCK_SIZE} (250)")
+    p.add_argument("--retries", type=int, default=2, help="повторы при отсутствии ответа на блок (2)")
+    p.add_argument("--no-reset", action="store_true", help="не делать сброс 11 01 после чтения")
+    p.add_argument("--overwrite", action="store_true", help="перезаписать существующий файл")
+    p.add_argument("--compare", metavar="FILE", help="сравнить считанное с эталонным файлом")
+    p.set_defaults(func=cmd_read_mt35e)
+
+    p = sub.add_parser(
+        "checksum",
+        help="проверить/пересчитать внутреннюю контрольную сумму калибровок MT35E (локально, 480 КиБ)",
+    )
+    p.add_argument("firmware", help="образ .bin/.hex ровно 491520 байт (0x78000)")
+    p.add_argument("--fix", action="store_true", help="пересчитать внутреннюю КС и записать исправленный файл")
+    p.add_argument("-o", "--output", help="куда сохранить исправленный образ (обязательно с --fix)")
+    p.set_defaults(func=cmd_checksum, log=None, verbose=0)
+
+    p = sub.add_parser(
+        "program",
+        help="записать образ MT35E 2.1 (491520 байт) по подтверждённой последовательности SPS",
+    )
+    add_conn_args(p)
+    p.add_argument("firmware", help="образ .bin ровно 491520 байт (0x78000)")
+    p.add_argument("--vin", help="VIN для 3B 90 (по умолчанию читается из ЭБУ 1A 90)")
+    p.add_argument("--shopcode", default=MT35E_DEFAULT_SHOPCODE.decode("ascii"),
+                   help="код для 3B 98, 10 ASCII-символов (по умолчанию T000000000)")
+    p.add_argument("--prog-date", help="дата для 3B 99: YYYY-MM-DD (по умолчанию сегодня)")
+    p.add_argument("--block-timeout-ms", type=int, default=5000, help="таймаут блока 36, мс (5000)")
+    p.add_argument("--step-timeout-ms", type=int, default=5000, help="таймаут шага, мс (5000)")
+    p.add_argument("--reset-delay-ms", type=int, default=800, help="пауза после сброса 11 01, мс (800)")
+    p.add_argument("--allow-real-write", action="store_true",
+                   help="разрешить реальную запись (стирание и перепрошивка ЭБУ!)")
+    p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение PROGRAM")
+    p.add_argument("--allow-low-voltage", action="store_true", help="не блокировать запись при U < 10.5 В")
+    p.add_argument("--force-ecu", action="store_true", help="писать, даже если ЭБУ не опознан как MT35E")
+    p.set_defaults(func=cmd_program)
+
+    p = sub.add_parser("terminal", help="интерактивный KWP2000-терминал")
+    add_conn_args(p)
+    p.set_defaults(func=cmd_terminal)
+
+    return parser
+
+
+def cmd_info_entry(args: argparse.Namespace) -> int:
+    return _connect_for_info(args)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+    log_path = setup_logging(args)
+    if log_path is not None:
+        print(f"Лог обмена: {log_path}", file=sys.stderr)
+    try:
+        return int(args.func(args) or 0)
+    except KeyboardInterrupt:
+        print("\nПрервано пользователем.", file=sys.stderr)
+        return 130
+    except AdapterError as exc:
+        print(f"Ошибка адаптера: {exc}", file=sys.stderr)
+        return 2
+    except TransportError as exc:
+        print(f"Ошибка связи: {exc}", file=sys.stderr)
+        return 2
+    except (FlashError, KwpError) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 2
+    except FirmwareError as exc:
+        print(f"Ошибка файла прошивки: {exc}", file=sys.stderr)
+        return 2
+    except FileNotFoundError as exc:
+        print(f"Файл не найден: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "verbose", 0) and args.verbose >= 2:
+            raise
+        print(f"Непредвиденная ошибка: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+        print("Запустите с -vv для трассировки или пришлите лог (--log file).", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

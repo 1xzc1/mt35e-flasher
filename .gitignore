@@ -1,0 +1,21 @@
+# Python caches / build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+
+# Local logs and personal session data (not for publication)
+SESSION_STATE.md
+logs/
+*.log
+incoming/session_logs/
+incoming/sps_dump/
+incoming/Delco/
+
+# Firmware dumps, candidates and Windows dist ARE tracked in this repository.

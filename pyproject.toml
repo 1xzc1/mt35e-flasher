@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mt35e-flasher"
+version = "0.1.0"
+description = "K-line (KWP2000) toolbox for Delphi/ACDelco MT35E 2.1 (Opel Meriva A) via CHIPSOFT J2534 Pro"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+mt35e-flasher = "mt35e_flasher.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mt35e_flasher*"]
+
+[tool.setuptools.package-data]
+mt35e_flasher = ["py.typed"]

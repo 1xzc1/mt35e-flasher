@@ -1,0 +1,67 @@
+"""Optional Tk smoke/integration tests for GUI stage 1.
+
+Each scenario runs in its own Python process (one Tk root per process), which
+also keeps macOS Tk 8.6 happy.  Skipped when Tk/a display is unavailable.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _tk_importable() -> bool:
+    try:
+        import tkinter  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+@unittest.skipUnless(_tk_importable(), "модуль tkinter недоступен")
+class TkGuiStage1Tests(unittest.TestCase):
+    def _run_scenario(self, scenario: str) -> None:
+        code = (
+            f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
+            "from tests.gui_tk_scenarios import main; raise SystemExit(main())"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-c", code, scenario],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                self.fail(f"GUI scenario {scenario!r} timed out (Tk hang?)")
+        if res.returncode == 77:
+            self.skipTest(res.stdout.strip() or "Tk/дисплей недоступен")
+        self.assertEqual(
+            res.returncode,
+            0,
+            msg=f"GUI scenario {scenario!r} failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+        )
+
+    def test_real_mode_hides_experimental_tab_until_expert(self):
+        self._run_scenario("real")
+
+    def test_sim_mode_full_stage1_flow(self):
+        self._run_scenario("sim")
+
+    def test_gui_can_start_on_live_tab(self):
+        self._run_scenario("live")
+
+
+if __name__ == "__main__":
+    unittest.main()

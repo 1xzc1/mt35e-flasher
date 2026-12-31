@@ -1,0 +1,273 @@
+"""Isolated GUI scenarios run in a child process by test_gui_tk.py.
+
+Each scenario creates exactly one Tk root: on macOS Tk 8.6 sequential roots
+with background workers in one process can hang.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+from mt35e_flasher.gui_logic import MT35E_STOCK_SHA256
+
+ROOT = Path(__file__).resolve().parents[1]
+STOCK = ROOT / "incoming" / "dumps" / "MT35E_2.1_stock_2026-12-31.bin"
+
+
+class _Skip(Exception):
+    pass
+
+
+def _open_app(sim: bool, initial_tab: str | None = None):
+    from mt35e_flasher.gui import MT35EApp
+
+    patches = [
+        mock.patch("mt35e_flasher.gui.messagebox.showerror"),
+        mock.patch("mt35e_flasher.gui.messagebox.showinfo"),
+        mock.patch("mt35e_flasher.gui.messagebox.showwarning"),
+        mock.patch("mt35e_flasher.gui.messagebox.askyesno", return_value=False),
+    ]
+    mocks = [p.start() for p in patches]
+    try:
+        app = MT35EApp(sim=sim, initial_tab=initial_tab)
+    except Exception as exc:  # noqa: BLE001
+        for p in reversed(patches):
+            p.stop()
+        if type(exc).__name__ == "TclError":
+            raise _Skip(f"Tk/дисплей недоступен: {exc}") from exc
+        raise
+    app.root.withdraw()
+    app.root.update()
+    return app, patches, mocks
+
+
+def _close_app(app, patches) -> None:
+    try:
+        app._on_disconnect()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        app._on_close()
+    except Exception:  # noqa: BLE001
+        pass
+    for p in reversed(patches):
+        p.stop()
+    logger = logging.getLogger("mt35e")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        try:
+            h.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _tabs(app) -> list[str]:
+    return [app.notebook.tab(t, "text").strip() for t in app.notebook.tabs()]
+
+
+def _pump(app, cond, timeout: float = 8.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.root.update()
+        if cond():
+            return
+        time.sleep(0.01)
+    app.root.update()
+    assert cond(), "GUI operation did not finish in time"
+
+
+def scenario_real() -> None:
+    app, patches, mocks = _open_app(sim=False)
+    showerror = mocks[0]
+    try:
+        tabs = _tabs(app)
+        assert "ЭБУ: идентификация и ошибки" in tabs, tabs
+        assert "Live данные" in tabs, tabs
+        assert "Прошивка MT35E" in tabs, tabs
+        assert "KWP2000 (эксперим.)" not in tabs, tabs
+        assert "Терминал и журнал" in tabs, tabs
+        assert tabs.index("Live данные") < tabs.index("Прошивка MT35E") < tabs.index("Терминал и журнал"), tabs
+
+        app.expert_var.set(True)
+        app._on_expert_change()
+        app.root.update()
+        assert "KWP2000 (эксперим.)" in _tabs(app), _tabs(app)
+
+        app.expert_var.set(False)
+        app._on_expert_change()
+        app.root.update()
+        assert "KWP2000 (эксперим.)" not in _tabs(app), _tabs(app)
+        assert not showerror.called
+    finally:
+        _close_app(app, patches)
+
+
+def scenario_sim() -> None:
+    app, patches, mocks = _open_app(sim=True)
+    showerror, askyesno = mocks[0], mocks[3]
+    try:
+        # --- tabs & offline image check ---
+        tabs = _tabs(app)
+        assert "Прошивка MT35E" in tabs, tabs
+        assert "KWP2000 (эксперим.)" in tabs, tabs
+        assert str(app.btn_unlock.cget("state")) == "disabled"
+        assert str(app.btn_image_check.cget("state")) == "normal"
+        if STOCK.exists():
+            app.image_path_var.set(str(STOCK))
+            app._do_image_check()
+            text = app.image_text.get("1.0", "end")
+            assert MT35E_STOCK_SHA256 in text, text
+            assert "133E" in text, text
+            assert "совпадает со стоковым образом" in text, text
+
+        if not STOCK.exists():
+            raise AssertionError("стоковый дамп отсутствует")
+        app.image_path_var.set(str(STOCK))
+
+        # --- connect to simulator ---
+        app._on_connect()
+        _pump(app, lambda: not app.busy and app.session is not None)
+        assert not showerror.called, showerror.call_args
+
+        # --- live data tab: start/stop read-only polling + CSV ---
+        assert "Live данные" in _tabs(app), _tabs(app)
+        assert str(app.btn_live_start.cget("state")) == "normal"
+        assert str(app.btn_live_stop.cget("state")) == "disabled"
+        csv_path = Path.cwd() / "live_gui.csv"
+        app.live_interval_var.set("0.2")
+        app.live_csv_var.set(True)
+        app.live_csv_path_var.set(str(csv_path))
+        app._do_live_start()
+        _pump(app, lambda: app._live_samples >= 2)
+        assert app.busy and app.busy_name == "live", (app.busy, app.busy_name)
+        assert str(app.btn_live_stop.cget("state")) == "normal"
+        assert str(app.btn_live_start.cget("state")) == "disabled"
+        assert "90 °C" in app.live_ect_var.get(), app.live_ect_var.get()
+        assert app.live_tree.set("ect", "value") == "90", app.live_tree.set("ect", "value")
+        assert app.live_tree.set("rpm", "value") == "750", app.live_tree.set("rpm", "value")
+        raw_text = app.live_raw_text.get("1.0", "end")
+        assert "Кадр #" in raw_text and "106 байт" in raw_text and "0B B8" in raw_text, raw_text
+        app._do_live_stop()
+        _pump(app, lambda: not app.busy)
+        assert app.session is not None
+        assert "Остановлено" in app.live_status_var.get(), app.live_status_var.get()
+        assert str(app.btn_live_save.cget("state")) == "normal"
+        log_text = app.log_text.get("1.0", "end")
+        assert "[OK] Live данные:" in log_text and "выполнено" in log_text, log_text[-1000:]
+        lines = csv_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) >= 3, lines
+        assert "ect_c" in lines[0] and "raw_hex" in lines[0], lines[0]
+
+        # --- extra button: save buffered live log for later analysis ---
+        showinfo = mocks[1]
+        showinfo.reset_mock()
+        saved_path = Path.cwd() / "live_saved.csv"
+        with mock.patch("mt35e_flasher.gui.filedialog.asksaveasfilename", return_value=str(saved_path)):
+            app._save_live_log()
+        assert saved_path.exists(), "live log was not saved"
+        saved_lines = saved_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(saved_lines) >= 3, saved_lines
+        assert "ect_c" in saved_lines[0] and "raw_hex" in saved_lines[0], saved_lines[0]
+        assert len(saved_lines[1].split(",")) == 12, saved_lines[1]
+        assert "Лог Live данных сохранён" in app.log_text.get("1.0", "end")
+        assert showinfo.call_count == 1, showinfo.call_args
+        assert not showerror.called, showerror.call_args
+
+        # --- unlock with reset + fast init re-init ---
+        app._do_unlock()
+        _pump(app, lambda: not app.busy)
+        unlock_text = app.unlock_text.get("1.0", "end")
+        assert "[OK] Сессия 10 85 — выполнено" in unlock_text, unlock_text
+        assert "[OK] SecurityAccess 27 01: seed 1E 31 — выполнено" in unlock_text, unlock_text
+        assert "[OK] SecurityAccess 27 02: ключ 4B F8 принят — выполнено" in unlock_text, unlock_text
+        assert "[OK] Сброс ЭБУ 11 01 — выполнено" in unlock_text, unlock_text
+        assert "[OK] Fast init после сброса 11 01 — выполнено" in unlock_text, unlock_text
+        assert "Проверка SecurityAccess завершена успешно" in unlock_text, unlock_text
+        assert "SecurityAccess подтверждён" in app.progress_text_var.get()
+        assert not showerror.called, showerror.call_args
+
+        # --- pre-flight after unlock (ECU must answer 1A again) ---
+        app._do_preflight()
+        _pump(app, lambda: not app.busy)
+        preflight = app.preflight_text.get("1.0", "end")
+        assert "✓ Образ: 491520 байт" in preflight, preflight
+        assert "sum16 133E" in preflight, preflight
+        assert "✓ Питание: 13.80 В" in preflight, preflight
+        assert "✓ ЭБУ: опознан как MT35E/Delphi" in preflight, preflight
+        assert "Итог: безопасные проверки пройдены" in preflight, preflight
+        assert not showerror.called, showerror.call_args
+
+        # --- unlock without reset ---
+        app.unlock_reset_var.set(False)
+        app._do_unlock()
+        _pump(app, lambda: not app.busy)
+        unlock_text = app.unlock_text.get("1.0", "end")
+        assert "ключ 4B F8 принят" in unlock_text, unlock_text
+        assert "Сброс ЭБУ 11 01" not in unlock_text, unlock_text
+        assert "Fast init после сброса" not in unlock_text, unlock_text
+        assert "сброс 11 01 отключён пользователем" in unlock_text, unlock_text
+        assert not showerror.called, showerror.call_args
+
+        # --- terminal guard: dangerous -> confirm; safe 10 85 -> no confirm ---
+        app.raw_var.set("27 02 4B F8")
+        askyesno.reset_mock()
+        app._do_raw()
+        assert askyesno.call_count == 1, askyesno.call_args
+        assert not app.busy
+        assert "SecurityAccess" in askyesno.call_args.args[0]
+
+        app.raw_var.set("10 85")
+        askyesno.reset_mock()
+        app._do_raw()
+        _pump(app, lambda: not app.busy)
+        assert not askyesno.called, askyesno.call_args
+
+        # --- expert mode bypasses terminal confirmations ---
+        app.expert_var.set(True)
+        app._on_expert_change()
+        app.raw_var.set("27 02 4B F8")
+        askyesno.reset_mock()
+        app._do_raw()
+        _pump(app, lambda: not app.busy)
+        assert not askyesno.called, askyesno.call_args
+        assert not showerror.called, showerror.call_args
+    finally:
+        _close_app(app, patches)
+
+
+def scenario_live_initial() -> None:
+    app, patches, mocks = _open_app(sim=True, initial_tab="live")
+    try:
+        assert str(app.notebook.select()) == str(app.tab_live), app.notebook.select()
+        assert str(app.btn_live_start.cget("state")) == "disabled"
+        assert str(app.btn_live_stop.cget("state")) == "disabled"
+        assert str(app.btn_live_save.cget("state")) == "disabled"
+        assert "Live данные" in _tabs(app), _tabs(app)
+    finally:
+        _close_app(app, patches)
+
+
+_SCENARIOS = {"real": scenario_real, "sim": scenario_sim, "live": scenario_live_initial}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    name = argv[0] if argv else ""
+    if name not in _SCENARIOS:
+        print(f"unknown scenario: {name!r}", file=sys.stderr)
+        return 2
+    try:
+        _SCENARIOS[name]()
+    except _Skip as exc:
+        print(f"SKIP: {exc}")
+        return 77
+    print(f"SCENARIO OK: {name}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
