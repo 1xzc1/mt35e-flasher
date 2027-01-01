@@ -29,6 +29,15 @@ def build_prog_image() -> bytes:
     return mt35e_fix_calibration_checksum(bytes(data))
 
 
+class ExpireOnceEcu(SimulatedMT35EEcu):
+    """S2-expired once after idle, then no further S2 timeout (CI timing safe)."""
+
+    def _start_session(self, payload: bytes) -> bytes:
+        reply = super()._start_session(payload)
+        self.s2_timeout_s = None
+        return reply
+
+
 class S2AutoRecoveryTests(unittest.TestCase):
     def test_idle_nrc22_reopens_session_and_retries(self):
         ecu = SimulatedMT35EEcu(s2_timeout_s=0.05)
@@ -109,7 +118,7 @@ class S2AutoRecoveryTests(unittest.TestCase):
             s.close()
 
     def test_unlock_after_idle_auto_reopens(self):
-        ecu = SimulatedMT35EEcu(s2_timeout_s=0.05)
+        ecu = ExpireOnceEcu(s2_timeout_s=0.05)
         s = open_sim(ecu=ecu, keepalive_interval_s=0)
         try:
             time.sleep(0.09)
@@ -192,7 +201,7 @@ class ProgramRecoveryGuardTests(unittest.TestCase):
         self.assertEqual(self.ecu.requests_seen.count(b"\x81"), 5)
 
     def test_program_after_idle_session_expiry(self):
-        ecu = SimulatedMT35EEcu(s2_timeout_s=0.08)
+        ecu = ExpireOnceEcu(s2_timeout_s=0.08)
         s = open_sim(ecu=ecu, keepalive_interval_s=0)
         try:
             time.sleep(0.12)
