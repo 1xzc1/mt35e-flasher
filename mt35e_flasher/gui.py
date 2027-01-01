@@ -25,7 +25,10 @@ from .gui_logic import (
     PreflightReport,
     ProgramReadiness,
     build_preflight_report,
+    default_fixed_path,
+    detect_local_shopcode,
     evaluate_program_readiness,
+    fix_image_checksum_file,
     format_program_progress,
     inspect_image_file,
     terminal_guard,
@@ -160,7 +163,21 @@ class MT35EApp:
         self.image_path_var = tk.StringVar(value=str(default_image) if default_image.exists() else "")
         # Programming wizard (step-by-step)
         self.prog_vin_var = tk.StringVar()
-        self.prog_shopcode_var = tk.StringVar(value=MT35E_DEFAULT_SHOPCODE.decode("ascii"))
+        extra_shop_dirs: list[Path] = []
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            extra_shop_dirs = [exe_dir, exe_dir.parent]
+        detected_shopcode, self._shopcode_source = detect_local_shopcode(extra_dirs=extra_shop_dirs)
+        self.prog_shopcode_var = tk.StringVar(
+            value=detected_shopcode or MT35E_DEFAULT_SHOPCODE.decode("ascii")
+        )
+        if self._shopcode_source:
+            shopcode_hint = f"Shopcode подставлен автоматически ({self._shopcode_source}); можно изменить."
+        else:
+            shopcode_hint = (
+                "Shopcode не найден автоматически — введите 10 ASCII (для реального ЭБУ исходный код)."
+            )
+        self.prog_shopcode_hint_var = tk.StringVar(value=shopcode_hint)
         self.prog_date_var = tk.StringVar(value=time.strftime("%Y-%m-%d"))
         self.prog_check_vars: dict[str, tk.BooleanVar] = {
             key: tk.BooleanVar(value=False) for key, _label, _req in PROGRAM_CHECKLIST_ITEMS
@@ -213,6 +230,13 @@ class MT35EApp:
         self._append_log("MT35E Flasher готов. Подключите адаптер CHIPSOFT J2534 Pro и нажмите «Подключиться».")
         if self.log_path:
             self._append_log(f"Лог-файл: {self.log_path}")
+        if self._shopcode_source:
+            self._append_log(f"Shopcode подставлен автоматически ({self._shopcode_source}).")
+        else:
+            self._append_log(
+                "Shopcode не найден автоматически (shopcode.txt / SPS VIT2 / FLASH_PLAN.txt) — "
+                "проверьте поле в шаге 2 мастера."
+            )
         self._append_log(
             "Симулятор: поддерживает реальную последовательность MT35E (10 85, 27 01/02, 31 FD/01/02/08, "
             "83, 34/36/37 с 3-байтным адресом, 11 01, 3B, 82) и стандартные сервисы 23/35/36/3D."
@@ -508,7 +532,9 @@ class MT35EApp:
         imf.columnconfigure(1, weight=1)
         imf.rowconfigure(2, weight=1)
         ttk.Label(imf, text="Файл:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(imf, textvariable=self.image_path_var).grid(row=0, column=1, sticky="ew", padx=(6, 4), pady=2)
+        self.image_entry_check = ttk.Entry(imf, textvariable=self.image_path_var)
+        self.image_entry_check.grid(row=0, column=1, sticky="ew", padx=(6, 4), pady=2)
+        self.image_entry_check.bind("<Return>", lambda _e: self._do_image_check())
         ttk.Button(imf, text="…", width=3, command=self._browse_image_path).grid(row=0, column=2, pady=2)
         self.btn_image_check = ttk.Button(
             imf, text="Проверить локально", style="Action.TButton", command=self._do_image_check
@@ -595,6 +621,7 @@ class MT35EApp:
         row1.columnconfigure(0, weight=1)
         self.prog_image_entry = ttk.Entry(row1, textvariable=self.image_path_var, width=16)
         self.prog_image_entry.grid(row=0, column=0, sticky="ew")
+        self.prog_image_entry.bind("<Return>", lambda _e: self._do_image_check())
         self.btn_prog_browse = ttk.Button(row1, text="…", width=3, command=self._browse_image_path)
         self.btn_prog_browse.grid(row=0, column=1, padx=(4, 0))
         self.btn_prog_image_check = ttk.Button(
@@ -630,6 +657,13 @@ class MT35EApp:
             wraplength=420,
             justify="left",
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(3, 0))
+        ttk.Label(
+            s2,
+            textvariable=self.prog_shopcode_hint_var,
+            style="Subtitle.TLabel",
+            wraplength=420,
+            justify="left",
+        ).grid(row=3, column=0, columnspan=4, sticky="w")
 
         # --- step 3: manual readiness checklist ---------------------------
         s3 = ttk.LabelFrame(f, text=" Шаг 3. Чек-лист готовности (отметьте все пункты) ", padding=(8, 5))
@@ -1122,13 +1156,54 @@ class MT35EApp:
         )
         if path:
             self.image_path_var.set(path)
+            self._do_image_check()
+
+    def _offer_checksum_fix(self, path: str, report: ImageReport) -> tuple[str, ImageReport]:
+        """If the internal checksum is wrong/missing, offer to recalculate it."""
+        if not (
+            report.is_prog_size
+            and report.cal_marker_ok
+            and report.internal_checksum_valid is False
+        ):
+            return path, report
+        target = default_fixed_path(path)
+        stored = report.cal_checksum_stored
+        calc = report.cal_checksum_calc
+        answer = messagebox.askyesno(
+            "Внутренняя контрольная сумма не совпадает",
+            f"В файле {Path(path).name} внутренняя КС "
+            f"{stored:04X} не совпадает с расчётом {calc:04X}.\n\n"
+            f"Пересчитать КС и сохранить исправленный образ как:\n{target}?\n\n"
+            "Исходный файл не изменится; после пересчёта sum16 (31 02) изменится.",
+        )
+        if not answer:
+            self._append_log("Пересчёт внутренней КС: отклонён пользователем.")
+            return path, report
+        try:
+            out, new_report = fix_image_checksum_file(path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка пересчёта внутренней КС", str(exc))
+            self._append_log(f"Пересчёт внутренней КС: ошибка — {exc}")
+            return path, report
+        self.image_path_var.set(str(out))
+        self._set_text(self.image_text, "\n".join(new_report.lines()))
+        self._set_image_report(str(out), new_report)
+        self._append_log(
+            f"[OK] Внутренняя КС пересчитана: {stored:04X} → "
+            f"{new_report.cal_checksum_stored:04X}; 31 02 (sum16) {new_report.sum16:04X}; "
+            f"сохранено: {out} — выполнено"
+        )
+        messagebox.showinfo(
+            "Контрольная сумма исправлена",
+            f"Сохранено: {out}\n31 02 (sum16): {new_report.sum16:04X}",
+        )
+        return str(out), new_report
 
     def _do_image_check(self) -> None:
         path = self.image_path_var.get().strip()
         if not path:
+            # _browse_image_path() runs the check itself after a file is chosen.
             self._browse_image_path()
-            path = self.image_path_var.get().strip()
-        if not path:
             return
         try:
             report = inspect_image_file(path)
@@ -1156,6 +1231,7 @@ class MT35EApp:
             f"Локальная проверка образа: {path} — {report.size} байт, "
             f"SHA-256 {report.sha256[:16]}…, sum16 {report.sum16:04X}, {verdict}."
         )
+        self._offer_checksum_fix(path, report)
 
     # ------------------------------------------------------------------
     # Programming wizard (step-by-step)
@@ -1333,6 +1409,8 @@ class MT35EApp:
                 image = inspect_image_file(image_path)
             except Exception as exc:  # noqa: BLE001
                 image_error = str(exc)
+        if image is not None:
+            image_path, image = self._offer_checksum_fix(image_path, image)
 
         self._preflight_pending_path = image_path
         self._preflight_report = None

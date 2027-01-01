@@ -18,9 +18,15 @@ from mt35e_flasher.gui_logic import (
     PROGRAM_CHECKLIST_ITEMS,
     ImageReport,
     build_preflight_report,
+    default_fixed_path,
+    detect_local_shopcode,
     evaluate_program_readiness,
+    fix_image_checksum_file,
     format_program_progress,
     inspect_image_file,
+    parse_flash_plan_shopcode,
+    parse_shopcode_file,
+    parse_vit_shopcode,
     terminal_guard,
     validate_program_fields,
 )
@@ -458,6 +464,126 @@ class ProgramReadinessTests(unittest.TestCase):
         self.assertIn("100.0%", line)
         self.assertIn(f"блок {MT35E_PROG_BLOCKS}/{MT35E_PROG_BLOCKS}", line)
         self.assertIn("ETA 00:00", line)
+
+
+class ChecksumFixFileTests(unittest.TestCase):
+    def test_fix_bad_checksum_creates_valid_copy_and_keeps_original(self):
+        _stock_report_or_raise(self)
+        data = bytearray(STOCK.read_bytes())
+        data[0x100] ^= 0xFF
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "tuned_bad.bin"
+            bad.write_bytes(bytes(data))
+            before = bad.read_bytes()
+            out, report = fix_image_checksum_file(bad)
+            self.assertEqual(out, Path(tmp) / "tuned_bad_fixed.bin")
+            self.assertTrue(out.exists())
+            self.assertTrue(report.is_prog_size)
+            self.assertFalse(report.is_stock)
+            self.assertTrue(report.internal_checksum_valid)
+            self.assertEqual(report.cal_checksum_stored, report.cal_checksum_calc)
+            self.assertNotEqual(report.sum16, MT35E_STOCK_SUM16)
+            self.assertEqual(bad.read_bytes(), before)  # original untouched
+            self.assertFalse(inspect_image_file(bad).internal_checksum_valid)
+
+    def test_fix_gzip_bin1_writes_uncompressed_bin(self):
+        _stock_report_or_raise(self)
+        data = bytearray(STOCK.read_bytes())
+        data[0x200] ^= 0x01
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "x0900001.bin1"
+            src.write_bytes(gzip.compress(bytes(data)))
+            out, report = fix_image_checksum_file(src)
+            self.assertEqual(out.suffix, ".bin")
+            self.assertEqual(out.name, "x0900001_fixed.bin")
+            self.assertFalse(report.compressed)
+            self.assertTrue(report.internal_checksum_valid)
+
+    def test_fix_rejects_wrong_size_and_bad_marker(self):
+        _stock_report_or_raise(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            small = Path(tmp) / "small.bin"
+            small.write_bytes(b"\xFF" * 1024)
+            with self.assertRaises(FirmwareError):
+                fix_image_checksum_file(small)
+            bad_marker = bytearray(STOCK.read_bytes())
+            bad_marker[0x70002] = 0xAA
+            bad = Path(tmp) / "bad_marker.bin"
+            bad.write_bytes(bytes(bad_marker))
+            with self.assertRaises(FirmwareError):
+                fix_image_checksum_file(bad)
+
+    def test_default_fixed_path_avoids_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "image.bin"
+            self.assertEqual(default_fixed_path(src), Path(tmp) / "image_fixed.bin")
+            (Path(tmp) / "image_fixed.bin").write_bytes(b"x")
+            self.assertEqual(default_fixed_path(src), Path(tmp) / "image_fixed_2.bin")
+            (Path(tmp) / "image_fixed_2.bin").write_bytes(b"x")
+            self.assertEqual(default_fixed_path(src), Path(tmp) / "image_fixed_3.bin")
+            self.assertEqual(
+                default_fixed_path(Path(tmp) / "image_fixed.bin"),
+                Path(tmp) / "image_fixed_3.bin",
+            )
+
+
+class ShopcodeDetectionTests(unittest.TestCase):
+    def test_parse_helpers_ignore_sanitized_default(self):
+        self.assertEqual(parse_vit_shopcode("seed = 1E31\nshopcode = T123456789\n"), "T123456789")
+        self.assertIsNone(parse_vit_shopcode("shopcode = T000000000\n"))
+        self.assertEqual(parse_flash_plan_shopcode("--shopcode T123456789\n"), "T123456789")
+        self.assertIsNone(parse_flash_plan_shopcode("--shopcode T000000000\n"))
+        self.assertEqual(parse_shopcode_file("# comment\nshopcode = T123456789\n"), "T123456789")
+        self.assertEqual(parse_shopcode_file("T123456789\n"), "T123456789")
+        self.assertIsNone(parse_shopcode_file("T000000000\n"))
+
+    def test_nothing_found_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            self.assertEqual(
+                detect_local_shopcode(
+                    home=t, env={}, cwd=t, extra_dirs=[], sps_debug_dirs=[]
+                ),
+                (None, None),
+            )
+
+    def test_env_and_file_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "shopcode.txt").write_text("shopcode=T111111111\n", encoding="utf-8")
+            code, source = detect_local_shopcode(
+                home=t, env={"MT35E_SHOPCODE": "T222222222"}, cwd=t,
+                extra_dirs=[], sps_debug_dirs=[],
+            )
+            self.assertEqual(code, "T222222222")
+            self.assertIn("MT35E_SHOPCODE", source or "")
+            code, source = detect_local_shopcode(
+                home=t, env={"MT35E_SHOPCODE": "T000000000"}, cwd=t,
+                extra_dirs=[], sps_debug_dirs=[],
+            )
+            self.assertEqual(code, "T111111111")
+            self.assertIn("shopcode.txt", source or "")
+
+    def test_sps_vit2_and_flash_plan_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sps = t / "sps" / "spsDebug"
+            sps.mkdir(parents=True)
+            (sps / "VIT2_11_0.txt").write_text(
+                "seed = 1E31\nshopcode = T333333333\n", encoding="utf-8"
+            )
+            (t / "Desktop").mkdir()
+            (t / "Desktop" / "MT35E_FLASH_PLAN.txt").write_text(
+                "--shopcode T444444444\n", encoding="utf-8"
+            )
+            code, source = detect_local_shopcode(home=t, env={}, cwd=t, extra_dirs=[])
+            self.assertEqual(code, "T333333333")
+            self.assertIn("VIT2_11_0.txt", source or "")
+            # Without SPS debug files the FLASH_PLAN on the Desktop is used.
+            (sps / "VIT2_11_0.txt").unlink()
+            code, source = detect_local_shopcode(home=t, env={}, cwd=t, extra_dirs=[])
+            self.assertEqual(code, "T444444444")
+            self.assertIn("MT35E_FLASH_PLAN.txt", source or "")
 
 
 if __name__ == "__main__":

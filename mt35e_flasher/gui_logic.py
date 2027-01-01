@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import os
+import re
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
-from .firmware import FirmwareError, format_size, load_firmware
+from .firmware import FirmwareError, FirmwareImage, format_size, load_firmware
 from .mt35e import (
     MT35E_CAL_CHECKSUM_MARKER,
     MT35E_DEFAULT_SHOPCODE,
@@ -23,6 +25,7 @@ from .mt35e import (
     mt35e_bcd_date,
     mt35e_calibration_checksum,
     mt35e_calibration_marker,
+    mt35e_fix_calibration_checksum,
     mt35e_image_checksum,
     mt35e_stored_calibration_checksum,
 )
@@ -526,3 +529,213 @@ def format_program_progress(done: int, total: int, elapsed_s: float) -> str:
         f"{pct:5.1f}% · блок {blocks_done}/{MT35E_PROG_BLOCKS} · "
         f"{size_txt} · {speed_txt} · ETA {eta_txt}"
     )
+
+# ---------------------------------------------------------------------------
+# Auto-fix of the internal calibration checksum on opening an image
+# ---------------------------------------------------------------------------
+
+_FIXED_SUFFIX_RE = re.compile(r"_fixed(_\d+)?$")
+
+
+def default_fixed_path(path: str | Path) -> Path:
+    """Choose a new ``<name>_fixed.bin`` path without overwriting existing files."""
+    p = Path(path).expanduser()
+    base = _FIXED_SUFFIX_RE.sub("", p.stem) or p.stem
+    target = p.with_name(f"{base}_fixed.bin")
+    n = 2
+    while target.exists():
+        target = p.with_name(f"{base}_fixed_{n}.bin")
+        n += 1
+    return target
+
+
+def fix_image_checksum_file(
+    path: str | Path, out_path: str | Path | None = None
+) -> tuple[Path, ImageReport]:
+    """Recalculate the MT35E internal checksum and save a corrected copy.
+
+    Supports .bin, .hex and gzip-compressed .bin1 (the output is always an
+    uncompressed .bin).  Refuses images with a wrong size or a non-0xDC marker;
+    the original file is never modified.
+    """
+    p = Path(path).expanduser()
+    if not p.exists():
+        raise FirmwareError(f"файл не найден: {p}")
+    raw = p.read_bytes()
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(raw)
+        except OSError as exc:
+            raise FirmwareError(f"{p}: не удалось распаковать gzip: {exc}") from exc
+    else:
+        data = load_firmware(p).data
+    if len(data) != MT35E_PROG_SIZE:
+        raise FirmwareError(
+            f"размер образа {len(data)} байт не равен {MT35E_PROG_SIZE} (0x78000) — "
+            "внутреннюю КС пересчитывать нельзя"
+        )
+    marker = mt35e_calibration_marker(data)
+    if marker != MT35E_CAL_CHECKSUM_MARKER:
+        raise FirmwareError(
+            f"маркер 0x{marker:02X} по смещению 0x70002 не равен 0x{MT35E_CAL_CHECKSUM_MARKER:02X} — "
+            "это не формат MT35E 2.1, внутреннюю КС не пересчитать"
+        )
+    fixed = mt35e_fix_calibration_checksum(data)
+    target = Path(out_path).expanduser() if out_path is not None else default_fixed_path(p)
+    FirmwareImage(data=fixed).write_atomic(target)
+    return target, inspect_image_file(target)
+
+
+# ---------------------------------------------------------------------------
+# Automatic shopcode lookup (local machine only; nothing is hard-coded)
+# ---------------------------------------------------------------------------
+
+_SHOPCODE_VALUE_RE = re.compile(r"^[A-Za-z0-9]{10}$")
+_VIT_SHOPCODE_RE = re.compile(r"^\s*shopcode\s*=\s*([A-Za-z0-9]{10})\s*$", re.MULTILINE)
+_PLAN_SHOPCODE_RE = re.compile(r"--shopcode\s+([A-Za-z0-9]{10})(?![A-Za-z0-9])")
+
+
+def _valid_local_shopcode(value: str | None) -> str | None:
+    if not value:
+        return None
+    s = value.strip().strip("\"'")
+    if not _SHOPCODE_VALUE_RE.fullmatch(s):
+        return None
+    if s == MT35E_DEFAULT_SHOPCODE_TEXT:
+        return None
+    return s
+
+
+def parse_vit_shopcode(text: str) -> str | None:
+    """Extract ``shopcode = XXXXXXXXXX`` from an SPS VIT2 debug file."""
+    for match in _VIT_SHOPCODE_RE.finditer(text):
+        code = _valid_local_shopcode(match.group(1))
+        if code:
+            return code
+    return None
+
+
+def parse_flash_plan_shopcode(text: str) -> str | None:
+    """Extract ``--shopcode XXXXXXXXXX`` from FLASH_PLAN.txt."""
+    for match in _PLAN_SHOPCODE_RE.finditer(text):
+        code = _valid_local_shopcode(match.group(1))
+        if code:
+            return code
+    return None
+
+
+def parse_shopcode_file(text: str) -> str | None:
+    """Parse a local shopcode.txt (raw value or ``shopcode=...``)."""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        value = line.split("=", 1)[1] if "=" in line else line
+        code = _valid_local_shopcode(value)
+        if code:
+            return code
+    return None
+
+
+def _unique_paths(paths: Sequence[Path]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def detect_local_shopcode(
+    *,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+    extra_dirs: Sequence[Path] | None = None,
+    sps_debug_dirs: Sequence[Path] | None = None,
+) -> tuple[str | None, str | None]:
+    """Find the car's shopcode automatically on this machine.
+
+    Returns ``(shopcode, source)`` or ``(None, None)``.  The sanitized default
+    ``T000000000`` is never treated as a detected value.  Lookup order:
+    environment variable, local ``shopcode.txt``, SPS ``VIT2*.txt`` debug files,
+    ``FLASH_PLAN.txt`` (--shopcode ...).
+    """
+    home_p = Path(home).expanduser() if home is not None else Path.home()
+    env_map = os.environ if env is None else env
+
+    code = _valid_local_shopcode(env_map.get("MT35E_SHOPCODE"))
+    if code:
+        return code, "переменная окружения MT35E_SHOPCODE"
+
+    base_dirs: list[Path] = [Path(cwd).expanduser() if cwd is not None else Path.cwd()]
+    base_dirs.extend(Path(d).expanduser() for d in (extra_dirs or []))
+    if os.name == "nt" and env_map.get("APPDATA"):
+        base_dirs.append(Path(env_map["APPDATA"]) / "MT35EFlasher")
+    base_dirs.append(home_p / ".config" / "mt35e-flasher")
+    base_dirs = _unique_paths(base_dirs)
+
+    for d in base_dirs:
+        for name in ("shopcode.txt", "shopcode"):
+            p = d / name
+            if p.is_file():
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                code = parse_shopcode_file(text)
+                if code:
+                    return code, f"файл {p}"
+
+    if sps_debug_dirs is None:
+        sps_dirs: list[Path] = [home_p / "sps" / "spsDebug"]
+        if os.name == "nt":
+            try:
+                users_root = home_p.parent
+                if users_root.is_dir():
+                    sps_dirs.extend(
+                        u / "sps" / "spsDebug"
+                        for u in sorted(users_root.iterdir(), key=lambda x: str(x).lower())
+                        if u.is_dir()
+                    )
+            except OSError:
+                pass
+    else:
+        sps_dirs = [Path(d).expanduser() for d in sps_debug_dirs]
+
+    for d in _unique_paths(sps_dirs):
+        if not d.is_dir():
+            continue
+        try:
+            files = sorted(
+                d.glob("VIT2*.txt"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for f in files:
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            code = parse_vit_shopcode(text)
+            if code:
+                return code, f"SPS {f.name}"
+
+    plan_dirs = _unique_paths([*base_dirs, home_p / "Desktop"])
+    for d in plan_dirs:
+        for name in ("FLASH_PLAN.txt", "MT35E_FLASH_PLAN.txt"):
+            p = d / name
+            if p.is_file():
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                code = parse_flash_plan_shopcode(text)
+                if code:
+                    return code, f"файл {p.name}"
+
+    return None, None

@@ -342,11 +342,68 @@ def scenario_wizard() -> None:
         _close_app(app, patches)
 
 
+def scenario_openfix() -> None:
+    import os
+
+    os.environ["MT35E_SHOPCODE"] = "T123456789"
+    app, patches, mocks = _open_app(sim=True)
+    showerror, showinfo, askyesno = mocks[0], mocks[1], mocks[3]
+    try:
+        # Auto-detected shopcode from the local environment (public tests use a fake value).
+        assert app.prog_shopcode_var.get() == "T123456789", app.prog_shopcode_var.get()
+        assert "автоматически" in app.prog_shopcode_hint_var.get(), app.prog_shopcode_hint_var.get()
+
+        if not STOCK.exists():
+            raise AssertionError("стоковый дамп отсутствует")
+
+        # Selecting a valid image in the file dialog immediately runs the local check.
+        with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(STOCK)):
+            app._browse_image_path()
+        app.root.update()
+        assert app.image_path_var.get() == str(STOCK), app.image_path_var.get()
+        image_text = app.image_text.get("1.0", "end")
+        assert MT35E_STOCK_SHA256 in image_text, image_text
+        assert "совпадает со стоковым образом" in image_text, image_text
+        assert not askyesno.called, askyesno.call_args
+        assert not showinfo.called, showinfo.call_args
+
+        # A file with a broken/missing internal checksum is detected on open and
+        # the GUI offers to recalculate it into a new *_fixed.bin file.
+        data = bytearray(STOCK.read_bytes())
+        data[0x100] ^= 0xFF
+        bad = Path.cwd() / "bad_open.bin"
+        bad.write_bytes(bytes(data))
+        askyesno.reset_mock()
+        askyesno.return_value = True
+        showinfo.reset_mock()
+        with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(bad)):
+            app._browse_image_path()
+        app.root.update()
+        fixed = Path.cwd() / "bad_open_fixed.bin"
+        assert fixed.exists(), "fixed copy was not created"
+        assert app.image_path_var.get() == str(fixed), app.image_path_var.get()
+        image_text = app.image_text.get("1.0", "end")
+        assert "Внутр.КС:" in image_text and "✓" in image_text, image_text
+        assert "КС OK" in app.prog_image_summary_var.get(), app.prog_image_summary_var.get()
+        log_text = app.log_text.get("1.0", "end")
+        assert "Внутренняя КС пересчитана" in log_text, log_text[-800:]
+        assert askyesno.call_count == 1, askyesno.call_args
+        assert "контрольная сумма" in askyesno.call_args.args[0].lower(), askyesno.call_args
+        assert showinfo.call_count == 1, showinfo.call_args
+        assert not showerror.called, showerror.call_args
+        assert bad.read_bytes() == bytes(data)  # original file untouched
+        assert fixed.read_bytes() != bytes(data)
+    finally:
+        os.environ.pop("MT35E_SHOPCODE", None)
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
     "live": scenario_live_initial,
     "wizard": scenario_wizard,
+    "openfix": scenario_openfix,
 }
 
 

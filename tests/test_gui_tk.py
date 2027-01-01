@@ -65,6 +65,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_program_wizard_sim_flow(self):
         self._run_scenario("wizard")
 
+    def test_open_image_auto_check_and_checksum_fix_offer(self):
+        self._run_scenario("openfix")
+
 
 if __name__ == "__main__":
     unittest.main()
