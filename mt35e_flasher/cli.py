@@ -71,7 +71,9 @@ from .mt35e import (
     write_flash_download,
     write_flash_wma,
 )
+from .backup import make_live_backup
 from .j2534 import discover_j2534_dlls
+from .power import keep_awake
 from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
 from .transport import AdapterError, TransportError, discover_ports
 
@@ -825,53 +827,54 @@ def cmd_read_mt35e(args: argparse.Namespace) -> int:
     def step(message: str) -> None:
         print(f"[OK] {message}", flush=True)
 
-    with connected(args) as s:
-        mv, warn = check_battery(s.device)
-        if mv:
-            print(f"Питание : {mv / 1000.0:.2f} В" + (f" ({warn})" if warn else ""))
-        print(
-            f"Чтение FLASH MT35E 2.1 (только чтение): {args.address:#08x}.."
-            f"{args.address + args.size - 1:#08x}, {format_size(args.size)}, "
-            f"блок {args.block_size} байт, метод 23 <addr:3> <size:1> (SPS-диалект)"
-        )
-        prog = ProgressPrinter("Чтение MT35E")
-        try:
-            data = mt35e_read_flash(
-                s.client,
-                base=args.address,
-                size=args.size,
-                block_size=args.block_size,
-                reset=not args.no_reset,
-                step=step,
-                progress=prog,
-                timeout_ms=args.timeout_ms,
-                block_timeout_ms=args.timeout_ms,
-                retries=args.retries,
+    with keep_awake():
+        with connected(args) as s:
+            mv, warn = check_battery(s.device)
+            if mv:
+                print(f"Питание : {mv / 1000.0:.2f} В" + (f" ({warn})" if warn else ""))
+            print(
+                f"Чтение FLASH MT35E 2.1 (только чтение): {args.address:#08x}.."
+                f"{args.address + args.size - 1:#08x}, {format_size(args.size)}, "
+                f"блок {args.block_size} байт, метод 23 <addr:3> <size:1> (SPS-диалект)"
             )
-        finally:
-            prog.finish()
-        img = FirmwareImage(data=data)
-        saved = img.write_atomic(out)
-        checksum = mt35e_image_checksum(data)
-        print(f"[OK] Дамп сохранён: {saved} — {format_size(len(data))}")
-        print(f"SHA-256 : {img.sha256}")
-        print(f"MD5     : {hashlib.md5(data).hexdigest()}")
-        print(f"CRC32   : {zlib.crc32(data) & 0xFFFFFFFF:08X}")
-        print(f"sum16   : {checksum:04X}")
-        if args.compare:
-            ref = load_firmware(args.compare)
-            diffs = ref.compare(img)
-            if ref.size == img.size and not diffs:
-                print(f"Сверка с {args.compare}: содержимое совпадает побайтно. OK")
-            else:
-                total = sum(e - st for st, e, _a, _b in diffs)
-                print(
-                    f"Сверка с {args.compare}: РАЗЛИЧИЯ — {len(diffs)} диапазон(ов), "
-                    f"{total} байт (размер файла {ref.size}, прочитано {img.size})"
+            prog = ProgressPrinter("Чтение MT35E")
+            try:
+                data = mt35e_read_flash(
+                    s.client,
+                    base=args.address,
+                    size=args.size,
+                    block_size=args.block_size,
+                    reset=not args.no_reset,
+                    step=step,
+                    progress=prog,
+                    timeout_ms=args.timeout_ms,
+                    block_timeout_ms=args.timeout_ms,
+                    retries=args.retries,
                 )
-                for start, end, va, vb in diffs[:10]:
-                    print(f"  {start:#08x}..{end - 1:#08x}: эталон {va:#04x}, ЭБУ {vb:#04x}")
-                return 1
+            finally:
+                prog.finish()
+            img = FirmwareImage(data=data)
+            saved = img.write_atomic(out)
+            checksum = mt35e_image_checksum(data)
+            print(f"[OK] Дамп сохранён: {saved} — {format_size(len(data))}")
+            print(f"SHA-256 : {img.sha256}")
+            print(f"MD5     : {hashlib.md5(data).hexdigest()}")
+            print(f"CRC32   : {zlib.crc32(data) & 0xFFFFFFFF:08X}")
+            print(f"sum16   : {checksum:04X}")
+            if args.compare:
+                ref = load_firmware(args.compare)
+                diffs = ref.compare(img)
+                if ref.size == img.size and not diffs:
+                    print(f"Сверка с {args.compare}: содержимое совпадает побайтно. OK")
+                else:
+                    total = sum(e - st for st, e, _a, _b in diffs)
+                    print(
+                        f"Сверка с {args.compare}: РАЗЛИЧИЯ — {len(diffs)} диапазон(ов), "
+                        f"{total} байт (размер файла {ref.size}, прочитано {img.size})"
+                    )
+                    for start, end, va, vb in diffs[:10]:
+                        print(f"  {start:#08x}..{end - 1:#08x}: эталон {va:#04x}, ЭБУ {vb:#04x}")
+                    return 1
     return 0
 
 
@@ -963,7 +966,7 @@ def cmd_program(args: argparse.Namespace) -> int:
             print(
                 "ЗАПИСЬ НА РЕАЛЬНЫЙ ЭБУ ЗАБЛОКИРОВАНА.\n"
                 "Используется подтверждённая последовательность SPS (стирание 31 01 + запись 491520 байт).\n"
-                "Перед записью сохраните резервную копию (у нас есть стоковый образ x0900001.bin1.dec).\n"
+                "Перед стиранием выполняется живой бэкап ЭБУ (491520 байт) и сохраняются идентификаторы 1A 80..9F.\n"
                 "Если вы понимаете риск и питание стабильно, добавьте --allow-real-write.",
                 file=sys.stderr,
             )
@@ -980,45 +983,82 @@ def cmd_program(args: argparse.Namespace) -> int:
     def step(message: str) -> None:
         print(f"[OK] {message}", flush=True)
 
-    with connected(args) as s:
-        if real:
-            ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x90))
-            _print_ident(ident)
-            if not ident.looks_like_mt35e and not args.force_ecu:
-                print(
-                    "Ошибка: ЭБУ не опознан как MT35E/Delphi (добавьте --force-ecu, если уверены).",
-                    file=sys.stderr,
-                )
-                return 2
-            mv, warn = check_battery(s.device)
-            if warn:
-                print(f"WARNING: {warn}")
-            if mv and mv < 10_500 and not args.allow_low_voltage:
-                print(
-                    f"Ошибка: напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена "
-                    "(--allow-low-voltage, чтобы проигнорировать).",
-                    file=sys.stderr,
-                )
-                return 2
+    with keep_awake():
+        with connected(args) as s:
+            if real:
+                ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x90))
+                _print_ident(ident)
+                if not ident.looks_like_mt35e and not args.force_ecu:
+                    print(
+                        "Ошибка: ЭБУ не опознан как MT35E/Delphi (добавьте --force-ecu, если уверены).",
+                        file=sys.stderr,
+                    )
+                    return 2
+                mv, warn = check_battery(s.device)
+                if warn:
+                    print(f"WARNING: {warn}")
+                if mv and mv < 10_500 and not args.allow_low_voltage:
+                    print(
+                        f"Ошибка: напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена "
+                        "(--allow-low-voltage, чтобы проигнорировать).",
+                        file=sys.stderr,
+                    )
+                    return 2
 
-        prog = ProgressPrinter("Запись MT35E") if not args.sim else None
-        try:
-            result = mt35e_program_flash(
-                s.client,
-                img.data,
-                vin=args.vin,
-                shopcode=args.shopcode,
-                prog_date=args.prog_date,
-                progress=prog,
-                step=step,
-                block_timeout_ms=args.block_timeout_ms,
-                step_timeout_ms=args.step_timeout_ms,
-                reset_delay_s=0.0 if args.sim else args.reset_delay_ms / 1000.0,
-            )
-        finally:
-            if prog is not None:
-                prog.finish()
-        print(f"[OK] Программирование MT35E завершено: {result.summary()}")
+                if not args.skip_live_backup:
+                    backup_dir = Path(args.live_backup_dir).expanduser()
+                    log_path = Path(args.log).expanduser() if getattr(args, "log", None) else None
+                    print(
+                        f"Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт (~10–13 мин) → {backup_dir}",
+                        flush=True,
+                    )
+                    bprog = ProgressPrinter("Живой бэкап")
+                    try:
+                        backup = make_live_backup(
+                            s.client,
+                            out_dir=backup_dir,
+                            log_path=log_path,
+                            progress=bprog,
+                            reset_delay_s=args.reset_delay_ms / 1000.0,
+                            adapter_label=s.device.summary(),
+                            voltage_mv=mv or None,
+                        )
+                    finally:
+                        bprog.finish()
+                    print(
+                        f"[OK] Живой бэкап сохранён: {backup.backup_path} — {format_size(backup.size)}, "
+                        f"SHA-256 {backup.sha256[:16]}…, sum16 {backup.sum16:04X}, "
+                        f"сток: {'да' if backup.is_stock else 'нет'}"
+                    )
+                    ident_line = f"[OK] Идентификаторы 1A 80..9F сохранены: {backup.ident_json_path}"
+                    if backup.log_ident_json_path is not None:
+                        ident_line += f" (копия рядом с логом: {backup.log_ident_json_path})"
+                    print(ident_line)
+                else:
+                    print(
+                        "WARNING: --skip-live-backup: живой бэкап ЭБУ и JSON идентификаторов "
+                        "перед стиранием пропущены (на свой страх и риск).",
+                        file=sys.stderr,
+                    )
+
+            prog = ProgressPrinter("Запись MT35E") if not args.sim else None
+            try:
+                result = mt35e_program_flash(
+                    s.client,
+                    img.data,
+                    vin=args.vin,
+                    shopcode=args.shopcode,
+                    prog_date=args.prog_date,
+                    progress=prog,
+                    step=step,
+                    block_timeout_ms=args.block_timeout_ms,
+                    step_timeout_ms=args.step_timeout_ms,
+                    reset_delay_s=0.0 if args.sim else args.reset_delay_ms / 1000.0,
+                )
+            finally:
+                if prog is not None:
+                    prog.finish()
+            print(f"[OK] Программирование MT35E завершено: {result.summary()}")
     return 0
 
 
@@ -1222,6 +1262,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--block-timeout-ms", type=int, default=5000, help="таймаут блока 36, мс (5000)")
     p.add_argument("--step-timeout-ms", type=int, default=5000, help="таймаут шага, мс (5000)")
     p.add_argument("--reset-delay-ms", type=int, default=800, help="пауза после сброса 11 01, мс (800)")
+    p.add_argument("--live-backup-dir", default="backups",
+                   help="папка для живого бэкапа ЭБУ и JSON идентификаторов (по умолчанию backups)")
+    p.add_argument("--skip-live-backup", action="store_true",
+                   help="не читать живой бэкап ЭБУ и идентификаторы перед стиранием (на свой страх и риск)")
     p.add_argument("--allow-real-write", action="store_true",
                    help="разрешить реальную запись (стирание и перепрошивка ЭБУ!)")
     p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение PROGRAM")

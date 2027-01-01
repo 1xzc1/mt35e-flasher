@@ -43,9 +43,11 @@ from .editor import (
     default_edited_path,
     load_image_bytes,
 )
+from .backup import make_live_backup
 from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
 from .j2534 import discover_j2534_dlls, is_chipsoft_info
 from .kwp import format_hex
+from .power import keep_awake
 from .live import (
     LIVE_CHANNELS,
     LIVE_CSV_HEADER,
@@ -1971,40 +1973,86 @@ class MT35EApp:
         )
 
         def work() -> MT35EProgrammingResult:
-            if real:
-                mv, warn = check_battery(session.device)
-                if mv and mv < 10_500:
-                    raise FlashError(f"напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена")
-                if warn:
-                    self.q.put(("prog_step", f"Внимание: {warn}"))
-                ident = identify_ecu(session.client, ids=(0x80, 0x81, 0x82, 0x90))
-                if not ident.looks_like_mt35e:
-                    raise FlashError("ЭБУ не опознан как MT35E/Delphi — запись отменена")
-                self.q.put(("prog_step", "Повторная проверка ЭБУ и питания перед записью — выполнено"))
-            started = time.monotonic()
-            state = {"last": 0.0}
+            with keep_awake():
+                if real:
+                    mv, warn = check_battery(session.device)
+                    if mv and mv < 10_500:
+                        raise FlashError(f"напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена")
+                    if warn:
+                        self.q.put(("prog_info", f"Внимание: {warn}"))
+                    ident = identify_ecu(session.client, ids=(0x80, 0x81, 0x82, 0x90))
+                    if not ident.looks_like_mt35e:
+                        raise FlashError("ЭБУ не опознан как MT35E/Delphi — запись отменена")
+                    self.q.put(("prog_step", "Повторная проверка ЭБУ и питания перед записью — выполнено"))
 
-            def step_cb(message: str) -> None:
-                self.q.put(("prog_step", message))
+                    self.q.put(
+                        (
+                            "prog_info",
+                            "Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт (~10–13 мин)…",
+                        )
+                    )
+                    bstart = time.monotonic()
+                    blast = {"last": 0.0}
 
-            def prog_cb(done: int, total: int) -> None:
-                now = time.monotonic()
-                if done >= total or now - state["last"] >= 0.1:
-                    state["last"] = now
-                    self.q.put(("prog_progress", done, total, now - started))
+                    def bprog(done: int, total: int) -> None:
+                        now = time.monotonic()
+                        if done >= total or now - blast["last"] >= 0.15:
+                            blast["last"] = now
+                            self.q.put(("backup_progress", done, total, now - bstart))
 
-            return mt35e_program_flash(
-                session.client,
-                img.data,
-                vin=vin,
-                shopcode=shopcode,
-                prog_date=prog_date,
-                progress=prog_cb,
-                step=step_cb,
-                step_timeout_ms=5000,
-                block_timeout_ms=5000,
-                reset_delay_s=0.0 if session.simulated else 0.8,
-            )
+                    backup = make_live_backup(
+                        session.client,
+                        out_dir=Path("backups"),
+                        log_path=self.log_path,
+                        progress=bprog,
+                        reset_delay_s=0.8 if not session.simulated else 0.0,
+                        adapter_label=session.device.summary(),
+                        voltage_mv=mv or None,
+                    )
+                    self.q.put(
+                        (
+                            "prog_info",
+                            f"Живой бэкап сохранён: {backup.backup_path} "
+                            f"({format_size(backup.size)}, SHA-256 {backup.sha256[:16]}…, "
+                            f"sum16 {backup.sum16:04X}, сток: {'да' if backup.is_stock else 'нет'})",
+                        )
+                    )
+                    ident_line = f"Идентификаторы 1A 80..9F сохранены: {backup.ident_json_path}"
+                    if backup.log_ident_json_path is not None:
+                        ident_line += f" (копия рядом с логом: {backup.log_ident_json_path})"
+                    self.q.put(("prog_info", ident_line))
+                    self.q.put(
+                        (
+                            "prog_step",
+                            "Живой бэкап ЭБУ и идентификаторы 1A 80..9F сохранены — выполнено",
+                        )
+                    )
+                    self.q.put(("prog_reset", "Живой бэкап завершён, начинаю запись…"))
+
+                started = time.monotonic()
+                state = {"last": 0.0}
+
+                def step_cb(message: str) -> None:
+                    self.q.put(("prog_step", message))
+
+                def prog_cb(done: int, total: int) -> None:
+                    now = time.monotonic()
+                    if done >= total or now - state["last"] >= 0.1:
+                        state["last"] = now
+                        self.q.put(("prog_progress", done, total, now - started))
+
+                return mt35e_program_flash(
+                    session.client,
+                    img.data,
+                    vin=vin,
+                    shopcode=shopcode,
+                    prog_date=prog_date,
+                    progress=prog_cb,
+                    step=step_cb,
+                    step_timeout_ms=5000,
+                    block_timeout_ms=5000,
+                    reset_delay_s=0.0 if session.simulated else 0.8,
+                )
 
         self._spawn("program", work)
         self.root.after_idle(self._scroll_wizard_to_bottom)
@@ -2031,6 +2079,19 @@ class MT35EApp:
         elif kind == "prog_step":
             self._append_text(self.prog_steps_text, f"[OK] {ev[1]}")
             self._append_log(f"[OK] {ev[1]}")
+        elif kind == "prog_info":
+            self._append_text(self.prog_steps_text, str(ev[1]))
+            self._append_log(str(ev[1]))
+        elif kind == "backup_progress":
+            done, total, elapsed = int(ev[1]), int(ev[2]), float(ev[3])
+            pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)
+            self.prog_progress_pct.set(pct)
+            self.prog_progress_var.set("Живой бэкап: " + format_program_progress(done, total, elapsed))
+            self.progress_var.set(pct)
+            self.progress_text_var.set(f"Живой бэкап: {pct:5.1f}%")
+        elif kind == "prog_reset":
+            self.prog_progress_pct.set(0.0)
+            self.prog_progress_var.set(str(ev[1]))
         elif kind == "prog_progress":
             done, total, elapsed = int(ev[1]), int(ev[2]), float(ev[3])
             pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)

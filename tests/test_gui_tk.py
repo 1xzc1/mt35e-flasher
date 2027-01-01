@@ -77,6 +77,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_j2534_adapter_selection(self):
         self._run_scenario("j2534")
 
+    def test_gui_program_live_backup_flow(self):
+        self._run_scenario("backup_gui")
+
 
 if __name__ == "__main__":
     unittest.main()

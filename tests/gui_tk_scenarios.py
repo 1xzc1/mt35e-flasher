@@ -625,6 +625,52 @@ def scenario_j2534_select() -> None:
         _close_app(app, patches)
 
 
+def scenario_backup_gui() -> None:
+    from mt35e_flasher.firmware import load_firmware
+
+    if not STOCK.exists():
+        raise AssertionError("стоковый дамп отсутствует")
+    app, patches, mocks = _open_app(sim=True)
+    showerror = mocks[0]
+    try:
+        app._on_connect()
+        _pump(app, lambda: not app.busy and app.session is not None)
+        assert app.session is not None
+        img = load_firmware(STOCK)
+        app._start_program_worker(
+            app.session,
+            img,
+            "W0L0TEST000000001",
+            "T123456789",
+            "2026-12-31",
+            True,  # real-mode path: live backup + identifiers JSON before writing
+        )
+        _pump(
+            app,
+            lambda: not app.busy and "Прошивка MT35E завершена" in app.prog_result_text.get("1.0", "end"),
+            timeout=25.0,
+        )
+        steps = app.prog_steps_text.get("1.0", "end")
+        assert "Живой бэкап ЭБУ и идентификаторы 1A 80..9F сохранены" in steps, steps
+        assert "Живой бэкап сохранён:" in steps, steps
+        log_text = app.log_text.get("1.0", "end")
+        assert "Живой бэкап сохранён:" in log_text, log_text[-1200:]
+        backups = list((Path.cwd() / "backups").glob("W0L0TEST000000001_*_ident.json"))
+        bins = list((Path.cwd() / "backups").glob("W0L0TEST000000001_*.bin"))
+        assert backups, "ident JSON not created in backups/"
+        assert bins, "live backup .bin not created in backups/"
+        import json
+
+        payload = json.loads(backups[0].read_text(encoding="utf-8"))
+        assert payload["vin"] == "W0L0TEST000000001"
+        assert payload["shopcode"] == "T123456789"
+        assert "0x80" in payload["identifiers"]
+        assert "Прошивка MT35E завершена" in app.prog_result_text.get("1.0", "end")
+        assert not showerror.called, showerror.call_args
+    finally:
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
@@ -634,6 +680,7 @@ _SCENARIOS = {
     "editor": scenario_editor,
     "donate": scenario_donate,
     "j2534": scenario_j2534_select,
+    "backup_gui": scenario_backup_gui,
 }
 
 
