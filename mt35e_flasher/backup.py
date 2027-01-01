@@ -10,11 +10,11 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Sequence
 
 from .firmware import FirmwareImage
 from .gui_logic import MT35E_STOCK_SHA256
-from .kwp import KwpClient, format_hex
+from .kwp import Dtc, KwpClient, format_hex
 from .mt35e import (
     MT35E_PROG_SIZE,
     FlashError,
@@ -24,6 +24,7 @@ from .mt35e import (
     mt35e_image_checksum,
     mt35e_read_flash,
     mt35e_verify_calibration_checksum,
+    read_dtc_auto,
 )
 
 ProgressFn = Callable[[int, int], None]
@@ -162,6 +163,7 @@ class LiveBackupResult:
     is_stock: bool
     elapsed_s: float
     ident: IdentificationResult
+    dtcs_before: tuple[Dtc, ...] | None = None
 
 
 def _safe_token(value: str | None) -> str:
@@ -190,6 +192,8 @@ def build_identifiers_payload(
     is_stock: bool | None = None,
     adapter: str = "",
     voltage_mv: int | None = None,
+    dtcs_before: Sequence[Dtc] | None = None,
+    dtc_before_error: str | None = None,
 ) -> dict:
     """JSON-serializable identifiers (1A 80..9F) and backup metadata."""
     ids: dict[str, dict[str, str]] = {}
@@ -207,6 +211,15 @@ def build_identifiers_payload(
         "looks_like_mt35e": ident.looks_like_mt35e,
         "identifiers": ids,
         "identifier_errors": errors,
+        "dtcs_before": (
+            [
+                {"code": f"P{d.code:04X}", "code_num": d.code, "status": d.status}
+                for d in dtcs_before
+            ]
+            if dtcs_before is not None
+            else None
+        ),
+        "dtc_before_error": dtc_before_error,
     }
     if backup_path is not None:
         payload["backup"] = {
@@ -263,6 +276,13 @@ def make_live_backup(
     ts_safe = _safe_token(ts) or "now"
 
     ident = identify_ecu(client, ids=tuple(ident_ids))
+    dtcs_before: tuple[Dtc, ...] | None = None
+    dtc_before_error: str | None = None
+    try:
+        dtc_list, _variant = read_dtc_auto(client)
+        dtcs_before = tuple(dtc_list)
+    except Exception as exc:  # noqa: BLE001 - snapshot is advisory
+        dtc_before_error = str(exc)
     old_auto_recover = client.auto_recover
     client.auto_recover = False
     try:
@@ -292,6 +312,8 @@ def make_live_backup(
             is_stock=is_stock,
             adapter=adapter_label,
             voltage_mv=voltage_mv,
+            dtcs_before=dtcs_before,
+            dtc_before_error=dtc_before_error,
         )
         ident_json_path = saved.with_name(saved.stem + "_ident.json")
         _write_json(ident_json_path, payload)
@@ -346,6 +368,7 @@ def make_live_backup(
             is_stock=is_stock,
             elapsed_s=time.monotonic() - started,
             ident=ident,
+            dtcs_before=dtcs_before,
         )
     finally:
         client.auto_recover = old_auto_recover

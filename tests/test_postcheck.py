@@ -74,7 +74,7 @@ class PostcheckSimTests(unittest.TestCase):
         self.assertFalse(res.dtc_clear)
         self.assertEqual(len(res.dtcs), 3)
         report = res.report()
-        self.assertIn("✗ DTC: найдены коды — P0171", report)
+        self.assertIn("✗ DTC: новые коды — P0171", report)
         self.assertIn("P0420", report)
         self.assertIn("Итог: пост-проверка требует внимания", report)
         self.assertTrue(any("DTC прочитаны (3)" in s for s in steps), steps)
@@ -106,6 +106,41 @@ class PostcheckSimTests(unittest.TestCase):
         self.assertTrue(res.dtc_clear)
         self.assertTrue(self.session.client.comm_active)
         self.assertTrue(any("fast init 81" in s for s in steps), steps)
+
+    def test_pre_existing_dtcs_are_not_counted_as_new(self):
+        from mt35e_flasher.mt35e import read_dtc_auto
+
+        before, _variant = read_dtc_auto(self.session.client)
+        self.assertEqual(len(before), 3)
+        res = run_post_program_check(
+            self.session.client,
+            expected_vin="W0L0TEST000000001",
+            expected_shopcode="T123456789",
+            expected_prog_date="2026-12-31",
+            pre_existing_dtcs=before,
+        )
+        self.assertTrue(res.ok, res.report())
+        self.assertTrue(res.dtc_ok)
+        self.assertFalse(res.dtc_clear)
+        self.assertEqual(res.new_dtcs, ())
+        self.assertEqual(len(res.pre_existing_dtcs), 3)
+        report = res.report()
+        self.assertIn("✓ DTC: новых кодов нет; остались прежние", report)
+        self.assertIn("P0171", report)
+        self.assertIn("новых DTC нет", report)
+
+    def test_new_dtc_relative_to_baseline_fails(self):
+        res = run_post_program_check(
+            self.session.client,
+            expected_vin="W0L0TEST000000001",
+            expected_shopcode="T123456789",
+            expected_prog_date="2026-12-31",
+            pre_existing_dtcs=[],
+        )
+        self.assertFalse(res.ok)
+        self.assertFalse(res.dtc_ok)
+        self.assertEqual(len(res.new_dtcs), 3)
+        self.assertIn("✗ DTC: новые коды", res.report())
 
     def test_wrong_expected_values_are_reported(self):
         self.ecu.dtcs.clear()

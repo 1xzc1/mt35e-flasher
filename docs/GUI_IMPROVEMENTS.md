@@ -383,7 +383,7 @@
   `fix_image_checksum_file` (bad checksum, gzip `.bin1`, wrong size/marker), `detect_local_shopcode`
   (env/`shopcode.txt`/SPS VIT2/`FLASH_PLAN`, приоритеты, игнорирование `T000000000`); Tk-сценарии
   `wizard` (полный `program --sim` через GUI) и `openfix` (автопроверка при выборе файла, предложение
-  пересчитать КС, авто-подстановка shopcode из локального источника). Всего **242/242 теста OK** на macOS.
+  пересчитать КС, авто-подстановка shopcode из локального источника). Всего **244/244 теста OK** на macOS.
 - **Что не проверено**: реальная запись через мастер на автомобиле (ожидает команды пользователя);
   на Windows-пакете требуется пересборка с новым GUI (см. SESSION_STATE.md).
 
@@ -418,7 +418,7 @@
   байт-в-байт, восстановление стока из комбо, смешанные состояния, свои пороги и валидация,
   gzip/битая КС, сохранение и отмена); Tk-сценарий `editor` в `tests/gui_tk_scenarios.py`
   (открытие комбо → проверка EGR ВЫКЛ / E2 ВКЛ / 108/105 → переключения → свои пороги →
-  сохранение → сброс → открытие стока). Всего **242/242 тестов OK**.
+  сохранение → сброс → открытие стока). Всего **244/244 тестов OK**.
 - **Скриншоты**: `docs/screenshots/editor_combo.png`, `editor_stock.png`, `editor_custom.png`
   (сняты с реального Tk-окна, 2x Retina).
 
@@ -433,7 +433,7 @@
   открытое окно.
 - Ссылка и текст вынесены в `donation.py`; переопределение — `MT35E_DONATION_URL` или
   `DONATION_URL` в локальном `local_config.py`. При запуске строка поддержки пишется в журнал.
-- Тесты: `tests/test_donation.py` (2) + Tk-сценарий `donate`; всего **242/242 тестов OK**.
+- Тесты: `tests/test_donation.py` (2) + Tk-сценарий `donate`; всего **244/244 тестов OK**.
 - Скриншот: `docs/screenshots/donation.png`. Раздел «Поддержать автора» добавлен в README и
   USER_GUIDE.
 
@@ -460,7 +460,7 @@
   pre-flight GUI. На реальном авто проверен только CHIPSOFT.
 - Тесты: `tests/test_j2534_select.py` (6: выбор пути/CHIPSOFT/единственной DLL/нескольких/нет DLL,
   отказ не-J2534 библиотеки) + Tk-сценарий `j2534` (список и выбор DLL); всего
-  **242/242 тестов OK** на macOS.
+  **244/244 тестов OK** на macOS.
 
 ---
 
@@ -475,7 +475,7 @@
   ES_SYSTEM_REQUIRED)` с восстановлением) оборачивает `program`, `read-mt35e` и GUI-мастер.
 - **GUI-мастер:** перед записью показывает прогресс живого бэкапа в шаге 5, пишет бэкап в
   `backups/` и JSON идентификаторов; при сбое бэкапа прошивка не запускается.
-- **Тесты:** `tests/test_backup.py` (2) + `tests/test_power.py` (3) + Tk-сценарий `backup_gui` (живой бэкап и JSON в GUI-мастере); всего **242/242 теста OK**.
+- **Тесты:** `tests/test_backup.py` (2) + `tests/test_power.py` (3) + Tk-сценарий `backup_gui` (живой бэкап и JSON в GUI-мастере); всего **244/244 теста OK**.
 - `backups/` и `*_ident.json` добавлены в `.gitignore` (локальные VIN/Shopcode не публикуются).
 
 ---
@@ -507,7 +507,7 @@
   с ECT и временем. Сброс адаптаций (`31 xx`) не добавлялся: подтверждённой рутины нет.
 - **Тесты:** `tests/test_compat.py` (6), Tk-сценарий `mt35e_read` (чтение 491 520 байт в GUI),
   расширения `test_editor` (2 теста отчёта), `test_live` (`FanDetectorTests`, 4), сценарии
-  `live` (детектор) и `editor` (файл отчёта), `wizard` (строка совместимости); всего **242/242 OK**
+  `live` (детектор) и `editor` (файл отчёта), `wizard` (строка совместимости); всего **244/244 OK**
   на macOS.
 
 ---
@@ -538,7 +538,7 @@
   двухколоночные ступени, JSON-профили; на `editor_custom` виден выбранный «Термостат 92 °C»).
 - **Тесты:** `test_editor.py` +3 (JSON-профили: round-trip/замена/удаление, валидация/ошибки,
   путь по умолчанию/env), Tk-сценарии `real`/`sim` (баннер, заголовок, стиль кнопки) и `editor`
-  (сохранение → загрузка → удаление профиля в локальном JSON); всего **242/242 OK** на macOS.
+  (сохранение → загрузка → удаление профиля в локальном JSON); всего **244/244 OK** на macOS.
 
 ---
 
@@ -567,7 +567,7 @@
 - **Тесты:** `tests/test_postcheck.py` (6: sim-проверка после program, DTC, неверные ожидания,
   ошибка DTC/связи, CLI `--post-check`), `tests/test_backup.py` (+2: проверка места/прав/битого
   пути, шаги переинициализации), `test_gui_logic` (elapsed в строке прогресса), Tk-сценарий
-  `wizard` (кнопка пост-проверки после записи); всего **242/242 OK** на macOS.
+  `wizard` (кнопка пост-проверки после записи); всего **244/244 OK** на macOS.
 
 ---
 
@@ -609,8 +609,22 @@
   GUI-чтение FLASH можно отменить; вкладка «Проверки» прокручиваемая.
 - **CI/документация:** добавлен `.github/workflows/tests.yml` (ubuntu/macos/windows, Python 3.10,
   `xvfb-run` для Linux); в README/USER_GUIDE обновлены устаревшие «этап 1», пример токенов
-  `Z16XEP/D06001/12249823 JY/FHWC` помечен как `x0900001`, добавлены новые модули и 242 теста.
+  `Z16XEP/D06001/12249823 JY/FHWC` помечен как `x0900001`, добавлены новые модули и 244 теста.
 - **Тесты:** новые `test_session` (5), `test_app_paths` (5), `test_recovery` (4), дополнения
   `test_keepalive` (+2), `test_backup` (+3), `test_mt35e_program` (+3), Tk-сценарий `recovery_gui`
-  и расширение `backup_gui` (skip live backup); macOS `Ran 242 tests — OK (skipped=1)`,
-  Windows 8.1 32-bit `Ran 242 tests — OK (skipped=3)`.
+  и расширение `backup_gui` (skip live backup); macOS `Ran 244 tests — OK (skipped=1)`,
+  Windows 8.1 32-bit `Ran 244 tests — OK (skipped=3)`.
+
+### Дополнение §18a: DTC-снимок до прошивки и GitHub Releases (выполнено)
+- `make_live_backup()` сохраняет DTC до стирания в `_ident.json` (`dtcs_before`, `dtc_before_error`)
+  и в `LiveBackupResult.dtcs_before`; GUI/CLI передают снимок в `run_post_program_check`
+  (`pre_existing_dtcs`). `evaluate_postcheck` различает `new_dtcs` и `pre_existing_dtcs`: новые DTC
+  делают `ok=False`, прежние показываются примечанием; отчёт содержит «новых кодов нет; остались
+  прежние…». Тесты `test_pre_existing_dtcs_are_not_counted_as_new`,
+  `test_new_dtc_relative_to_baseline_fails`, проверка `dtcs_before` в `test_backup`.
+- Тяжёлый `dist/windows/MT35E-Flasher-Windows-Portable.zip` (18 181 264 Б, SHA-256
+  `2a8db71783794d070a347e9717641990f2d0e73a1bd4cf093afe53b5a8de0f64`) вынесен в GitHub Releases
+  `v0.1.0`; в `main` остались `dist/windows/README.md` со ссылкой, `README_WINDOWS.txt` и
+  `SHA256SUMS.txt`; `dist/windows/*.zip` добавлен в `.gitignore`. Тесты: macOS `Ran 244 tests — OK
+  (skipped=1)`, Windows 8.1 32-bit `Ran 244 tests — OK (skipped=3)`; zip пересобран, PYZ без
+  `local_config`, чистая проверка 1974 файла BAD=0, CLI `--post-check` и GUI `--sim` OK.

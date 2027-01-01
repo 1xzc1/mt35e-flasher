@@ -1038,6 +1038,7 @@ def cmd_program(args: argparse.Namespace) -> int:
     def step(message: str) -> None:
         print(f"[OK] {message}", flush=True)
 
+    pre_dtcs = None
     with keep_awake():
         with connected(args) as s:
             s.suspend_keepalive()
@@ -1164,6 +1165,7 @@ def cmd_program(args: argparse.Namespace) -> int:
                         f"SHA-256 {backup.sha256[:16]}…, sum16 {backup.sum16:04X}, "
                         f"сток: {'да' if backup.is_stock else 'нет'}"
                     )
+                    pre_dtcs = backup.dtcs_before
                     ident_line = f"[OK] Идентификаторы 1A 80..9F сохранены: {backup.ident_json_path}"
                     if backup.log_ident_json_path is not None:
                         ident_line += f" (копия рядом с логом: {backup.log_ident_json_path})"
@@ -1209,6 +1211,7 @@ def cmd_program(args: argparse.Namespace) -> int:
                     expected_vin=result.vin,
                     expected_shopcode=result.shopcode,
                     expected_prog_date=result.prog_date,
+                    pre_existing_dtcs=pre_dtcs,
                     step=step,
                 )
                 print(post.report())

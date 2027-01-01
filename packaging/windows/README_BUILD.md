@@ -1,7 +1,9 @@
 # Сборка портативного Windows-пакета MT35E Flasher
 
-Пакет: `dist/windows/MT35E-Flasher-Windows-Portable.zip` (18 177 381 байт)
-SHA-256 zip: `195b4a281a70752d3d58e48d55094edf88c009c0728c479ea4bd99bcbdf11fc7`
+Публикация: GitHub Releases `v0.1.0` — <https://github.com/1xzc1/mt35e-flasher/releases/tag/v0.1.0>
+Ассет: `MT35E-Flasher-Windows-Portable.zip` (18 181 264 байт)
+SHA-256 zip: `2a8db71783794d070a347e9717641990f2d0e73a1bd4cf093afe53b5a8de0f64`
+(в `main` тяжёлый zip не хранится; см. `dist/windows/README.md`)
 
 Пересобран: 01.01.2027 на Windows 8.1, Python 3.10.11 **32-bit**, PyInstaller (onedir).
 
@@ -30,12 +32,12 @@ SHA-256 zip: `195b4a281a70752d3d58e48d55094edf88c009c0728c479ea4bd99bcbdf11fc7`
 
 **Исходники и тесты (32-bit Python 3.10.11):**
 - `C:\Python310\python.exe -m unittest discover -s tests -v` →
-  `Ran 242 tests in 143.246s — OK (skipped=3)`.
+  `Ran 244 tests in 143.212s — OK (skipped=3)`.
 - 3 пропуска — тесты POSIX-заглушки J2534 (`test_j2534_stub`/`test_j2534_select` собирают `.so`);
   все 11 Tk-сценариев GUI прошли.
 - `tests/test_power.py`: `test_real_windows_setthreadexecutionstate` — **ok** (реальный вызов
   `ctypes.windll.kernel32.SetThreadExecutionState` на 32-битном Python; остальные тесты — с моками).
-- На macOS: `Ran 242 tests — OK (skipped=1)` (пропущен только тест Windows API).
+- На macOS: `Ran 244 tests — OK (skipped=1)` (пропущен только тест Windows API).
 
 **Чистая папка `C:\mt35e_clean_test_new\MT35E-Flasher-Windows` (из zip, без Python в PATH):**
 - **Проверка PYZ:** `mt35e_flasher.local_config` отсутствует в GUI/CLI exe (build_portable.py
@@ -55,6 +57,6 @@ SHA-256 zip: `195b4a281a70752d3d58e48d55094edf88c009c0728c479ea4bd99bcbdf11fc7`
   errors="replace")`), пересобрано и перепроверено; тест `test_configure_stdio_sets_utf8_and_replace_errors`.
 
 **Развёрнуто:** `C:\MT35E-Flasher-Windows\` обновлён из новой сборки (старая папка сохранена как
-`C:\mt35e_work\MT35E-Flasher-Windows_prev_20270102`, локальные `FLASH_PLAN.txt` и
+`C:\mt35e_work\MT35E-Flasher-Windows_prev_20270103`, локальные `FLASH_PLAN.txt` и
 `SESSION_STATE_LOCAL.txt` восстановлены). Python/PyInstaller на «чистой» машине не требуется;
 драйвер CHIPSOFT J2534 (или COM-порт) ставится отдельно.

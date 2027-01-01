@@ -43,6 +43,10 @@ class PostProgramCheckResult:
     dtc_variant: tuple[int, int] | None = None
     error: str | None = None
     dtc_error: str | None = None
+    dtcs_before: tuple[Dtc, ...] | None = None
+    new_dtcs: tuple[Dtc, ...] = ()
+    pre_existing_dtcs: tuple[Dtc, ...] = ()
+    dtc_ok: bool = False
 
     def lines(self) -> list[str]:
         if self.error:
@@ -69,15 +73,27 @@ class PostProgramCheckResult:
             out.append(f"✗ DTC: не удалось прочитать — {self.dtc_error}")
         elif self.dtc_clear:
             out.append("✓ DTC: кодов неисправностей нет")
+        elif self.dtc_ok:
+            codes = ", ".join(
+                f"{dtc.code_text} (status {dtc.status:#04x})" for dtc in self.pre_existing_dtcs
+            )
+            out.append(
+                f"✓ DTC: новых кодов нет; остались прежние (до прошивки): {codes} — "
+                "проверьте после поездки"
+            )
         else:
             codes = ", ".join(
-                f"{dtc.code_text} (status {dtc.status:#04x})" for dtc in self.dtcs
+                f"{dtc.code_text} (status {dtc.status:#04x})" for dtc in self.new_dtcs
             )
-            out.append(f"✗ DTC: найдены коды — {codes}")
+            out.append(f"✗ DTC: новые коды — {codes}")
+            if self.pre_existing_dtcs:
+                old_codes = ", ".join(d.code_text for d in self.pre_existing_dtcs)
+                out.append(f"  (до прошивки уже были: {old_codes})")
         if self.ok:
+            dtc_txt = "DTC нет" if self.dtc_clear else "новых DTC нет"
             out.append(
                 "Итог: пост-проверка пройдена — ЭБУ на связи в штатном режиме, "
-                "VIN/Shopcode/дата записаны, DTC нет."
+                f"VIN/Shopcode/дата записаны, {dtc_txt}."
             )
         else:
             out.append("Итог: пост-проверка требует внимания — см. пункты с ✗.")
@@ -103,6 +119,7 @@ def evaluate_postcheck(
     expected_prog_date: str,
     dtc_variant: tuple[int, int] | None = None,
     dtc_error: str | None = None,
+    dtcs_before: Sequence[Dtc] | None = None,
 ) -> PostProgramCheckResult:
     """Compare identifiers read from the ECU with the values written by program."""
     exp_vin = expected_vin.strip()
@@ -122,8 +139,18 @@ def evaluate_postcheck(
     ident_ok = bool(looks and vin_ok and shop_ok and date_ok)
     dtc_tuple = tuple(dtcs)
     dtc_clear = dtc_error is None and len(dtc_tuple) == 0
+    before_tuple = tuple(dtcs_before) if dtcs_before is not None else None
+    if before_tuple is None:
+        pre_codes: set[int] = set()
+        new_tuple = dtc_tuple
+        pre_existing = ()
+    else:
+        pre_codes = {d.code for d in before_tuple}
+        new_tuple = tuple(d for d in dtc_tuple if d.code not in pre_codes)
+        pre_existing = tuple(d for d in dtc_tuple if d.code in pre_codes)
+    dtc_ok = dtc_error is None and len(new_tuple) == 0
     return PostProgramCheckResult(
-        ok=bool(ident_ok and dtc_clear),
+        ok=bool(ident_ok and dtc_ok),
         ident_ok=ident_ok,
         vin_ok=vin_ok,
         vin_90_ok=vin_90_ok,
@@ -143,6 +170,10 @@ def evaluate_postcheck(
         looks_like_mt35e=bool(looks),
         dtc_variant=dtc_variant,
         dtc_error=dtc_error,
+        dtcs_before=before_tuple,
+        new_dtcs=new_tuple,
+        pre_existing_dtcs=pre_existing,
+        dtc_ok=dtc_ok,
     )
 
 
@@ -182,6 +213,7 @@ def run_post_program_check(
     step: StepFn | None = None,
     init_timeout_ms: int = 6000,
     timeout_ms: int = 5000,
+    pre_existing_dtcs: Sequence[Dtc] | None = None,
 ) -> PostProgramCheckResult:
     """Re-init K-line, read 1A 80/90 and DTC, compare with expected values."""
     try:
@@ -226,4 +258,5 @@ def run_post_program_check(
         expected_prog_date=expected_prog_date,
         dtc_variant=variant,
         dtc_error=dtc_error,
+        dtcs_before=pre_existing_dtcs,
     )

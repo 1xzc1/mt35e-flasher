@@ -349,6 +349,7 @@ class MT35EApp:
         self._last_program_result: MT35EProgrammingResult | None = None
         self._postcheck_result: PostProgramCheckResult | None = None
         self._recovery_backup: RecoveryBackup | None = None
+        self._pre_existing_dtcs = None
         self.prog_recovery_var = tk.StringVar(value="")
         self.skip_backup_var = tk.BooleanVar(value=False)
         self.skip_backup_path_var = tk.StringVar(value="")
@@ -2566,6 +2567,7 @@ class MT35EApp:
                     expected_vin=res.vin,
                     expected_shopcode=res.shopcode,
                     expected_prog_date=res.prog_date,
+                    pre_existing_dtcs=self._pre_existing_dtcs,
                     step=lambda message: self.q.put(("prog_step", message)),
                 )
 
@@ -2582,6 +2584,7 @@ class MT35EApp:
     ) -> None:
         self._last_program_result = None
         self._postcheck_result = None
+        self._pre_existing_dtcs = None
         self._set_text(self.prog_steps_text, "Запуск мастера прошивки…")
         self._set_text(
             self.prog_result_text,
@@ -2778,6 +2781,7 @@ class MT35EApp:
                                 f" (копия рядом с логом: {backup.log_ident_json_path})"
                             )
                         self.q.put(("prog_info", ident_line))
+                        self.q.put(("prog_dtcs_before", backup.dtcs_before))
                         self.q.put(
                             (
                                 "prog_step",
@@ -2857,6 +2861,8 @@ class MT35EApp:
         elif kind == "prog_info":
             self._append_text(self.prog_steps_text, str(ev[1]))
             self._append_log(str(ev[1]))
+        elif kind == "prog_dtcs_before":
+            self._pre_existing_dtcs = ev[1]
         elif kind == "backup_progress":
             done, total, elapsed = int(ev[1]), int(ev[2]), float(ev[3])
             pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)

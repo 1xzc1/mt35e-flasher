@@ -63,6 +63,9 @@ class LiveBackupTests(unittest.TestCase):
             self.assertEqual(payload["backup"]["sum16"], f"{result.sum16:04X}")
             self.assertFalse(payload["backup"]["matches_stock"])
             self.assertEqual(payload["backup"]["adapter"], "SIM")
+            self.assertEqual(len(payload["dtcs_before"]), 3)
+            self.assertEqual(payload["dtcs_before"][0]["code"], "P0171")
+            self.assertEqual(result.dtcs_before is not None and len(result.dtcs_before), 3)
             # A copy is placed next to the program log as well.
             self.assertIsNotNone(result.log_ident_json_path)
             assert result.log_ident_json_path is not None

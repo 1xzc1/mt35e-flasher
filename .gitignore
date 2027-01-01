@@ -30,3 +30,6 @@ backups/
 # Local user fan-threshold presets (Editor tab)
 fan_profiles.json
 fan_profiles.json.part
+
+# Heavy Windows package assets are published in GitHub Releases, not main
+dist/windows/*.zip

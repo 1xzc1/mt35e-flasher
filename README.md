@@ -45,12 +45,13 @@
 > * В репозитории также лежат **прошивки/дампы/кандидаты калибровок** (`incoming/dumps/`, `work/x0900001/`)
 >   и портативная сборка для Windows (`dist/windows/`). Личные логи (SPS/session logs) и сторонние
 >   проприетарные утилиты в публичный репозиторий не включены.
-> * Портативная сборка пересобрана 01.01.2027: `dist/windows/MT35E-Flasher-Windows-Portable.zip`
->   (18 177 381 байт, SHA-256 `195b4a281a70752d3d58e48d55094edf88c009c0728c479ea4bd99bcbdf11fc7`);
->   публичная сборка **не содержит** `mt35e_flasher.local_config` (проверка PYZ после сборки).
->   Проверена на Windows 8.1 32-bit: `Ran 242 tests — OK (skipped=3)`, чистая распаковка (1974 файла,
+> * Портативная сборка публикуется в **GitHub Releases**:
+>   <https://github.com/1xzc1/mt35e-flasher/releases/tag/v0.1.0> — `MT35E-Flasher-Windows-Portable.zip`
+>   (18 181 264 байт, SHA-256 `2a8db71783794d070a347e9717641990f2d0e73a1bd4cf093afe53b5a8de0f64`).
+>   Публичная сборка **не содержит** `mt35e_flasher.local_config` (проверка PYZ после сборки).
+>   Проверена на Windows 8.1 32-bit: `Ran 244 tests — OK (skipped=3)`, чистая распаковка (1974 файла,
 >   сверка SHA256SUMS — 0 расхождений), CLI `checksum`/`live --sim`/`program --sim --post-check`
->   и GUI `--sim`; PYZ GUI/CLI проверен на отсутствие `local_config`.
+>   и GUI `--sim`. В `main` тяжёлый zip не хранится — см. `dist/windows/README.md`.
 
 ---
 
@@ -88,7 +89,7 @@
 ```bash
 cd mt35e-flasher
 python -m pip install pyserial          # нужно только для реального адаптера в нативном USB-режиме
-python -m unittest discover -s tests    # 242 теста, железо не требуется
+python -m unittest discover -s tests    # 244 теста, железо не требуется
 ```
 
 Запуск из каталога проекта:
@@ -343,8 +344,9 @@ SecurityAccess, не стирает flash. Для реального MT35E 2.1 �
 - **Пост-проверка после записи.** Кнопка в мастере «Проверить после записи (1A 80/90 + DTC)» или
   CLI `program --post-check`: после финального `82` выполняется fast init, читаются `1A 80` и
   `1A 90`, VIN (оба источника), Shopcode и дата программирования сверяются с тем, что писали
-  `3B 90/98/99`, затем читаются DTC (`18 …`). Отчёт показывает каждый пункт ✓/✗; при найденных DTC
-  или несовпадении — предупреждение.
+  `3B 90/98/99`, затем читаются DTC (`18 …`). DTC до прошивки сохраняются в `_ident.json`
+  (`dtcs_before`), поэтому новые коды отличаются от уже существовавших (прежние DTC показываются
+  отдельно как замечание, а не как ошибка прошивки). Отчёт — по пунктам ✓/✗.
 - **Идентификаторы в JSON.** Вместе с бэкапом сохраняются сырые ответы `1A 80..9F` и их расшифровка
   (`VIN`, `Shopcode`, дата программирования, Part/Software-токены) в
   `backups/<VIN>_<timestamp>_ident.json`; при `--log FILE` копия пишется рядом с логом
@@ -602,7 +604,7 @@ mt35e_flasher/
                     с JSON-профилями, эксперим. KWP2000, терминал/журнал
   gui_logic.py      GUI-независимая логика: проверка образа/дампа, pre-flight, guard терминала
   sim.py            виртуальный адаптер + демо-ЭБУ
-tests/              242 юнит-теста (без железа), включая GUI-логику, Tk-сценарии, Live данные/детектор вентилятора, чтение MT35E, живой бэкап, совместимость ПО, редактор и JSON-профили вентилятора, КС и C-заглушку J2534 DLL
+tests/              244 юнит-теста (без железа), включая GUI-логику, Tk-сценарии, Live данные/детектор вентилятора, чтение MT35E, живой бэкап, совместимость ПО, редактор и JSON-профили вентилятора, КС и C-заглушку J2534 DLL
 ```
 
 Поток данных: `KwpClient` → `ChipSoftDevice/J2534DllDevice` → адаптер → K-line → ЭБУ.
@@ -669,7 +671,7 @@ checksum ISO 14230. `KwpClient` игнорирует loopback-эхо (`RX_TX_MSG
 python -m unittest discover -s tests -v
 ```
 
-* 242 теста (macOS: `Ran 242 tests — OK (skipped=1)`; Windows 8.1 32-bit: `Ran 242 tests — OK (skipped=3)`, включая Live данные и все Tk-сценарии): протокол CHIPSOFT (кадры, статусы, фильтры, fast/five-baud, loopback, прошивка),
+* 244 теста (macOS: `Ran 244 tests — OK (skipped=1)`; Windows 8.1 32-bit: `Ran 244 tests — OK (skipped=3)`, включая Live данные и все Tk-сценарии): протокол CHIPSOFT (кадры, статусы, фильтры, fast/five-baud, loopback, прошивка),
   KWP2000 (кодирование K-line, сервисы, NRC, загрузка/выгрузка, нестандартный maxBlock),
   FLASH-пайплайн на симуляторе (чтение, отмена, запись download/wma, pre/post-шаги, ошибки),
   прошивки (.bin/.hex, сравнение, бэкапы), CLI (все команды на `--sim`, защита записи),
@@ -687,12 +689,12 @@ python -m unittest discover -s tests -v
   и Tk-сценарии в отдельных процессах (вкладка MT35E, unlock, pre-flight, изоляция эксперим.
   вкладки, мастер прошивки, живой бэкап, чтение FLASH, редактор; без дисплея пропускаются),
   J2534 DLL-обёртка через C-заглушку (`cc`/`clang`/`gcc`, иначе тест пропускается).
-* Проверено: macOS — `Ran 242 tests — OK (skipped=1)` (пропущен только тест реального Windows API
+* Проверено: macOS — `Ran 244 tests — OK (skipped=1)` (пропущен только тест реального Windows API
   `test_power`; Live данные и Tk-сценарии идут). Windows 8.1, 32-bit Python 3.10.11 —
-  `Ran 242 tests — OK (skipped=3)` (3 пропуска — тесты POSIX-заглушки J2534; все Tk-сценарии и
+  `Ran 244 tests — OK (skipped=3)` (3 пропуска — тесты POSIX-заглушки J2534; все Tk-сценарии и
   реальный `test_real_windows_setthreadexecutionstate` с `ctypes.windll.kernel32.SetThreadExecutionState`
-  прошли). Портативная сборка `dist/windows/MT35E-Flasher-Windows-Portable.zip` пересобрана и
-  проверена на чистой папке Windows.
+  прошли). Портативная сборка опубликована в GitHub Releases (`v0.1.0`), проверена на чистой папке
+  Windows; в `main` остались `dist/windows/README.md`, `README_WINDOWS.txt` и `SHA256SUMS.txt`.
 * Реальный адаптер и ЭБУ в тестах не используются. Нативный протокол CHIPSOFT проверен по
   документации и юнит-тестам; J2534-обёртка — на C-заглушке. При первом подключении к реальному
   железу начните с `info` и `probe --log logs/probe.log -v`.
