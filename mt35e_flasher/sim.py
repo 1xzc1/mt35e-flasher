@@ -73,6 +73,9 @@ class SimulatedMT35EEcu:
     def __init__(self, *, s2_timeout_s: float | None = None, s2_silent: bool = False) -> None:
         self.flash = build_demo_flash()
         self.vin = b"W0L0TEST000000001"
+        self.shopcode = b"T123456789"
+        self.prog_date_bcd = b"\x26\x12\x31"
+        self.ident_80_record: bytes | None = None
         self.dtcs: list[tuple[int, int]] = [(0x0171, 0x2F), (0x0300, 0x24), (0x0420, 0x08)]
         self.comm_started = False
         # Optional S2 idle-timeout model (disabled by default so legacy tests
@@ -319,12 +322,27 @@ class SimulatedMT35EEcu:
     def _tester_present(self, payload: bytes) -> bytes:
         return bytes([0x7E])
 
+    def _ident_80_default(self) -> bytes:
+        return (
+            self.vin[:17].ljust(17, b" ")
+            + self.shopcode[:10].ljust(10, b" ")
+            + b" "
+            + self.prog_date_bcd[:3]
+            + b"DEL  "
+            + b"011D22995055562925 "
+            + b"EZFHWD\x00\x07"
+            + b"D060015Z16XEP\x1d\x02"
+            + b"POP3309 "
+        )
+
     def _read_ident(self, payload: bytes) -> bytes:
         if len(payload) != 2:
             return self._neg(0x1A, 0x13)
         ident = payload[1]
+        if ident == 0x80 and self.ident_80_record is not None:
+            return bytes(self.ident_80_record)
         values = {
-            0x80: b"DELCO",
+            0x80: self._ident_80_default(),
             0x81: b"MT35E 2.1",
             0x82: b"DELPHI",
             0x87: b"1224923",

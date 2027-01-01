@@ -127,13 +127,21 @@ class CliSimTests(unittest.TestCase):
         self.assertIn("сессия 0x85", out)
         rc, out, _err = run_cli("ident", "--sim", "--ids", "80-82")
         self.assertEqual(rc, 0)
-        self.assertIn("DELCO", out)
+        self.assertIn("W0L0TEST000000001", out)
+        self.assertIn("Shopcode: T123456789", out)
         self.assertIn("MT35E 2.1", out)
 
     def test_missing_firmware_file(self):
         rc, _out, err = run_cli("write", "--sim", "/nonexistent/nope.bin")
         self.assertEqual(rc, 2)
         self.assertIn("не найден", err.lower())
+
+    def test_shopcode_command_sim(self):
+        rc, out, err = run_cli("shopcode", "--sim")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Shopcode: T123456789", out)
+        self.assertIn("2026-12-31", out)
+        self.assertIn("W0L0TEST000000001", out)
 
     def test_ports_command_does_not_crash(self):
         rc, out, _err = run_cli("ports")

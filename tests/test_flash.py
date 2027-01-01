@@ -76,6 +76,17 @@ class FlashSimTests(unittest.TestCase):
         self.assertIn("VIN W0L0TEST000000001", shown)
         self.assertIn("D060015Z16XEP", shown)
         self.assertIn("POP3309", shown)
+        self.assertEqual(result.shopcode, "T000000000")
+        self.assertEqual(result.programming_date, "2026-09-21")
+        from mt35e_flasher.mt35e import parse_ident_80, read_ecu_ident_80, read_ecu_shopcode
+
+        self.assertEqual(parse_ident_80(raw80).shopcode, "T000000000")
+        self.assertEqual(parse_ident_80(raw80[:27]).programming_date, None)
+        info = read_ecu_ident_80(self.s.client)
+        self.assertEqual(info.vin, "W0L0TEST000000001")
+        self.assertEqual(info.shopcode, "T123456789")
+        self.assertEqual(info.programming_date, "2026-12-31")
+        self.assertEqual(read_ecu_shopcode(self.s.client), "T123456789")
         self.assertTrue(result.looks_like_mt35e)
         self.assertTrue(IdentificationResult(values={0x80: b"DELCO"}).looks_like_mt35e)
         self.assertFalse(IdentificationResult(values={0x80: b"BOSCH EDC17"}).looks_like_mt35e)

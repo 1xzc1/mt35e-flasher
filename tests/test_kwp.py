@@ -85,7 +85,14 @@ class KwpClientSimTests(unittest.TestCase):
             s2.close()
 
     def test_identification(self):
-        self.assertEqual(self.client.read_identification(0x80), b"DELCO")
+        raw80 = self.client.read_identification(0x80)
+        self.assertTrue(raw80.startswith(b"W0L0TEST000000001"), raw80[:40])
+        from mt35e_flasher.mt35e import parse_ident_80
+
+        info = parse_ident_80(raw80)
+        self.assertEqual(info.vin, "W0L0TEST000000001")
+        self.assertEqual(info.shopcode, "T123456789")
+        self.assertEqual(info.programming_date, "2026-12-31")
         self.assertEqual(self.client.read_identification(0x81), b"MT35E 2.1")
         self.assertEqual(self.client.read_identification(0x90), b"W0L0TEST000000001")
         with self.assertRaises(NegativeResponseError) as cm:

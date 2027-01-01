@@ -136,16 +136,80 @@ def decode_ident_value(data: bytes, ident: int | None = None) -> str:
 
 
 @dataclass
+@dataclass(frozen=True)
+class Ident80Info:
+    """Decoded fields of the MT35E 1A 80 identification record."""
+
+    raw: bytes
+    vin: str | None = None
+    shopcode: str | None = None
+    programming_date: str | None = None
+
+
+def parse_ident_80(data: bytes) -> Ident80Info:
+    """Parse the mixed binary/ASCII MT35E 1A 80 record.
+
+    Layout observed on a real Z16XEP MT35E 2.1 (before/after SPS):
+      0..16   VIN (17 ASCII)
+      17..26  shopcode (10 ASCII, written by 3B 98; e.g. T506808437)
+      27      space
+      28..30  programming date BCD YY MM DD (3B 99; e.g. 26 12 31 = 2026-12-31)
+      31..    DEL ... calibration/software/tester strings
+    """
+    raw = bytes(data)
+    vin: str | None = None
+    if len(raw) >= 17 and all(0x20 <= b <= 0x7E for b in raw[:17]):
+        text = raw[:17].decode("ascii")
+        if text[:3].upper().startswith("W0L"):
+            vin = text
+    shopcode: str | None = None
+    if len(raw) >= 27:
+        part = raw[17:27]
+        if all(0x20 <= b <= 0x7E for b in part):
+            text = part.decode("ascii").strip()
+            if len(text) == 10 and text.isalnum():
+                shopcode = text
+    programming_date: str | None = None
+    if len(raw) >= 31:
+        def _bcd(v: int) -> int | None:
+            hi, lo = v >> 4, v & 0x0F
+            if hi > 9 or lo > 9:
+                return None
+            return hi * 10 + lo
+
+        yy, mm, dd = _bcd(raw[28]), _bcd(raw[29]), _bcd(raw[30])
+        if yy is not None and mm is not None and dd is not None and 1 <= mm <= 12 and 1 <= dd <= 31:
+            programming_date = f"20{yy:02d}-{mm:02d}-{dd:02d}"
+    return Ident80Info(raw=raw, vin=vin, shopcode=shopcode, programming_date=programming_date)
+
+
+@dataclass
 class IdentificationResult:
     values: dict[int, bytes] = field(default_factory=dict)
     errors: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def ident_80(self) -> Ident80Info | None:
+        raw = self.values.get(0x80)
+        return parse_ident_80(raw) if raw else None
+
+    @property
+    def shopcode(self) -> str | None:
+        info = self.ident_80
+        return info.shopcode if info is not None else None
+
+    @property
+    def programming_date(self) -> str | None:
+        info = self.ident_80
+        return info.programming_date if info is not None else None
 
     @property
     def vin(self) -> str | None:
         raw = self.values.get(0x90)
         if raw and len(raw) >= 17 and all(0x20 <= b <= 0x7E for b in raw[:17]):
             return raw[:17].decode("ascii")
-        return None
+        info = self.ident_80
+        return info.vin if info is not None else None
 
     @property
     def looks_like_mt35e(self) -> bool:
@@ -370,6 +434,28 @@ def mt35e_bcd_date(value: date | datetime | str | bytes | None = None) -> bytes:
         return ((n // 10) << 4) | (n % 10)
 
     return bytes((bcd(year // 100), bcd(year % 100), bcd(month), bcd(day)))
+
+
+def read_ecu_ident_80(client: KwpClient) -> Ident80Info:
+    """Read and parse the 1A 80 record (VIN, shopcode, programming date)."""
+    raw = client.read_identification(0x80)
+    info = parse_ident_80(raw)
+    if not info.shopcode and not info.vin:
+        raise FlashError(
+            "ответ 1A 80 не распознан как запись MT35E (нет VIN/shopcode); "
+            f"получено {format_hex(raw[:32])}…"
+        )
+    return info
+
+
+def read_ecu_shopcode(client: KwpClient) -> str:
+    """Read the shopcode written by 3B 98 from the ECU 1A 80 identification record."""
+    info = read_ecu_ident_80(client)
+    if not info.shopcode:
+        raise FlashError(
+            "shopcode не найден в ответе 1A 80 (ожидались 10 ASCII-символов по смещению 17..26)"
+        )
+    return info.shopcode
 
 
 def read_ecu_vin(client: KwpClient) -> str:

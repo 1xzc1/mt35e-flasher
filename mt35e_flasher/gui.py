@@ -70,6 +70,7 @@ from .mt35e import (
     mt35e_program_flash,
     mt35e_unlock,
     read_dtc_auto,
+    read_ecu_ident_80,
     read_flash,
     write_flash_download,
     write_flash_wma,
@@ -809,30 +810,33 @@ class MT35EApp:
         s2 = ttk.LabelFrame(f, text=" Шаг 2. Данные для записи (3B 90 / 3B 98 / 3B 99) ", padding=(8, 5))
         s2.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         s2.columnconfigure(1, weight=1)
-        s2.columnconfigure(3, weight=1)
         ttk.Label(s2, text="VIN (17):").grid(row=0, column=0, sticky="w", pady=1)
         self.prog_vin_entry = ttk.Entry(s2, textvariable=self.prog_vin_var, width=20)
         self.prog_vin_entry.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(5, 0), pady=1)
         ttk.Label(s2, text="Shopcode (10):").grid(row=1, column=0, sticky="w", pady=1)
         self.prog_shopcode_entry = ttk.Entry(s2, textvariable=self.prog_shopcode_var, width=13)
-        self.prog_shopcode_entry.grid(row=1, column=1, sticky="w", padx=(5, 8), pady=1)
-        ttk.Label(s2, text="Дата:").grid(row=1, column=2, sticky="e", pady=1)
+        self.prog_shopcode_entry.grid(row=1, column=1, sticky="w", padx=(5, 0), pady=1)
+        self.btn_prog_read_shopcode = ttk.Button(
+            s2, text="Shopcode из ЭБУ", command=self._do_read_shopcode
+        )
+        self.btn_prog_read_shopcode.grid(row=1, column=2, columnspan=2, sticky="w", padx=(6, 0), pady=1)
+        ttk.Label(s2, text="Дата:").grid(row=2, column=0, sticky="w", pady=1)
         self.prog_date_entry = ttk.Entry(s2, textvariable=self.prog_date_var, width=12)
-        self.prog_date_entry.grid(row=1, column=3, sticky="w", padx=(5, 0), pady=1)
+        self.prog_date_entry.grid(row=2, column=1, sticky="w", padx=(5, 0), pady=1)
         ttk.Label(
             s2,
-            text="Дата — YYYY-MM-DD. VIN — из ЭБУ; shopcode — исходный (не T000000000).",
+            text="Дата — YYYY-MM-DD. VIN и shopcode читаются из ЭБУ (1A 80) при проверке готовности.",
             style="Subtitle.TLabel",
             wraplength=420,
             justify="left",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(3, 0))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(3, 0))
         ttk.Label(
             s2,
             textvariable=self.prog_shopcode_hint_var,
             style="Subtitle.TLabel",
             wraplength=420,
             justify="left",
-        ).grid(row=3, column=0, columnspan=4, sticky="w")
+        ).grid(row=4, column=0, columnspan=4, sticky="w")
 
         # --- step 3: manual readiness checklist ---------------------------
         s3 = ttk.LabelFrame(f, text=" Шаг 3. Чек-лист готовности (отметьте все пункты) ", padding=(8, 5))
@@ -1308,6 +1312,7 @@ class MT35EApp:
             self.btn_unlock,
             self.btn_preflight,
             self.btn_prog_preflight,
+            self.btn_prog_read_shopcode,
             self.btn_read,
             self.btn_verify,
             self.btn_write,
@@ -1794,6 +1799,26 @@ class MT35EApp:
 
         self._spawn("unlock", work)
 
+    def _apply_ecu_shopcode(self, shopcode: str) -> None:
+        self.prog_shopcode_var.set(shopcode)
+        self._shopcode_source = "прочитан из ЭБУ (1A 80)"
+        self.prog_shopcode_hint_var.set(
+            "Shopcode прочитан из ЭБУ (1A 80); можно изменить вручную."
+        )
+        self._append_log(f"[OK] Shopcode из ЭБУ (1A 80): {shopcode} — выполнено")
+
+    def _do_read_shopcode(self) -> None:
+        session = self._require_session()
+        if session is None or self.busy:
+            return
+        self.ecu_progress.start(12)
+        self.progress_text_var.set("Чтение Shopcode из ЭБУ (1A 80, только чтение)…")
+
+        def work() -> object:
+            return read_ecu_ident_80(session.client)
+
+        self._spawn("read_shopcode", work)
+
     def _do_preflight(self) -> None:
         session = self._require_session()
         if session is None:
@@ -1832,6 +1857,8 @@ class MT35EApp:
                 ident_error = str(exc)
             ecu_summary = ""
             vin: str | None = None
+            shopcode: str | None = None
+            prog_date: str | None = None
             if ident is not None:
                 parts = [
                     f"{i:02X}={decode_ident_value(v)}"
@@ -1841,6 +1868,8 @@ class MT35EApp:
                 if len(ecu_summary) > 160:
                     ecu_summary = ecu_summary[:157] + "…"
                 vin = ident.vin
+                shopcode = ident.shopcode
+                prog_date = ident.programming_date
             return build_preflight_report(
                 image=image,
                 image_error=image_error,
@@ -1850,6 +1879,8 @@ class MT35EApp:
                 ecu_summary=ecu_summary,
                 vin=vin,
                 ecu_error=ident_error,
+                shopcode=shopcode,
+                prog_date=prog_date,
             )
 
         self._spawn("preflight", work)
@@ -3080,6 +3111,27 @@ class MT35EApp:
                 f"[OK] Проверка SecurityAccess завершена успешно: ключ {key_hex} принят{tail}.",
             )
             self._append_log(f"unlock: SecurityAccess подтверждён, ключ {key_hex}{tail}.")
+        elif name == "read_shopcode":
+            self.ecu_progress.stop()
+            self.busy = False
+            self.busy_name = ""
+            info = result
+            shopcode = getattr(info, "shopcode", None)
+            if shopcode:
+                self._apply_ecu_shopcode(shopcode)
+                vin = getattr(info, "vin", None)
+                if vin and not self.prog_vin_var.get().strip():
+                    self.prog_vin_var.set(vin)
+                pdate = getattr(info, "programming_date", None)
+                extra = f"; дата программирования: {pdate}" if pdate else ""
+                self.progress_text_var.set(f"Shopcode из ЭБУ: {shopcode}{extra}")
+            else:
+                messagebox.showwarning(
+                    "Shopcode не найден",
+                    "В ответе 1A 80 не найден shopcode (10 ASCII по смещению 17..26).",
+                )
+                self._append_log("Shopcode из ЭБУ: не найден в ответе 1A 80.")
+            self._update_actions()
         elif name == "preflight":
             self.ecu_progress.stop()
             self.busy = False
@@ -3091,6 +3143,8 @@ class MT35EApp:
                 self._set_text(self.preflight_text, "\n".join(rep.lines))
                 if rep.vin and not self.prog_vin_var.get().strip():
                     self.prog_vin_var.set(rep.vin)
+                if rep.shopcode:
+                    self._apply_ecu_shopcode(rep.shopcode)
                 if rep.ok:
                     details: list[str] = []
                     if rep.voltage_mv:
@@ -3099,6 +3153,8 @@ class MT35EApp:
                         details.append(f"VIN {rep.vin}")
                     if rep.ecu_is_mt35e:
                         details.append("ЭБУ MT35E")
+                    if rep.shopcode:
+                        details.append(f"shopcode {rep.shopcode}")
                     tail = (": " + " · ".join(details)) if details else ""
                     self.prog_preflight_var.set("✓ Проверка пройдена" + tail)
                 else:
@@ -3236,6 +3292,18 @@ class MT35EApp:
             self.progress_text_var.set("Live данные: ошибка")
             self._append_log(f"ОШИБКА (live): {message}")
             messagebox.showerror("Ошибка Live данных", message)
+            return
+        if name == "read_shopcode":
+            try:
+                self.ecu_progress.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self.busy = False
+            self.busy_name = ""
+            self._update_actions()
+            self._append_log(f"ОШИБКА (read_shopcode): {message}")
+            self.progress_text_var.set("Ошибка чтения Shopcode — подробности в журнале")
+            messagebox.showerror("Ошибка чтения Shopcode из ЭБУ", message)
             return
         if name in ("unlock", "preflight"):
             try:

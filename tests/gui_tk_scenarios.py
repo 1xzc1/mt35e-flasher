@@ -277,10 +277,24 @@ def scenario_wizard() -> None:
         for cb in app.prog_check_buttons:
             assert not cb.instate(["disabled"])
 
-        # Step 4: read-only readiness check fills VIN from the ECU.
+        # Step 2: read Shopcode from the ECU (1A 80) with the dedicated button.
+        assert not app.btn_prog_read_shopcode.instate(["disabled"])
+        app.prog_shopcode_var.set("T000000000")
+        app._do_read_shopcode()
+        _pump(app, lambda: not app.busy)
+        assert app.prog_shopcode_var.get() == "T123456789", app.prog_shopcode_var.get()
+        assert "прочитан из ЭБУ" in app.prog_shopcode_hint_var.get(), app.prog_shopcode_hint_var.get()
+        assert "Shopcode из ЭБУ (1A 80): T123456789" in app.log_text.get("1.0", "end")
+        assert "Shopcode из ЭБУ: T123456789" in app.progress_text_var.get()
+
+        # Step 4: pre-flight also reads VIN and Shopcode from 1A 80 automatically.
+        app.prog_shopcode_var.set("T000000000")
         app._do_preflight()
         _pump(app, lambda: not app.busy)
         assert app.prog_vin_var.get() == "W0L0TEST000000001", app.prog_vin_var.get()
+        assert app.prog_shopcode_var.get() == "T123456789", app.prog_shopcode_var.get()
+        assert "Shopcode (1A 80): T123456789" in app.preflight_text.get("1.0", "end")
+        assert "shopcode T123456789" in app.prog_preflight_var.get(), app.prog_preflight_var.get()
         assert "Проверка пройдена" in app.prog_preflight_var.get(), app.prog_preflight_var.get()
         assert "Проверить готовность" in app.prog_ready_var.get() or "Не готово" in app.prog_ready_var.get()
         # Not all manual checkboxes are ticked yet -> program button stays disabled.

@@ -207,6 +207,8 @@ class PreflightReport:
     vin: str | None = None
     voltage_mv: int | None = None
     ecu_is_mt35e: bool = False
+    shopcode: str | None = None
+    prog_date: str | None = None
 
 
 def build_preflight_report(
@@ -219,6 +221,8 @@ def build_preflight_report(
     ecu_summary: str = "",
     vin: str | None = None,
     ecu_error: str | None = None,
+    shopcode: str | None = None,
+    prog_date: str | None = None,
 ) -> PreflightReport:
     """Format safe pre-flight checks: image, voltage, ECU identification.
 
@@ -293,6 +297,11 @@ def build_preflight_report(
         ok = False
         extra = f" ({ecu_summary})" if ecu_summary else ""
         lines.append(f"✗ ЭБУ: не опознан как MT35E/Delphi{extra}")
+    if shopcode:
+        date_txt = f"; дата программирования {prog_date}" if prog_date else ""
+        lines.append(f"✓ Shopcode (1A 80): {shopcode}{date_txt}")
+    elif ecu_is_mt35e:
+        lines.append("? Shopcode: не найден в ответе 1A 80")
 
     lines.append("☐ SPS/Tech2Win закрыты — проверьте вручную")
     lines.append(
@@ -311,6 +320,8 @@ def build_preflight_report(
         vin=vin,
         voltage_mv=voltage_mv,
         ecu_is_mt35e=bool(ecu_is_mt35e),
+        shopcode=shopcode,
+        prog_date=prog_date,
     )
 
 

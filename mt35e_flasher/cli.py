@@ -65,6 +65,7 @@ from .mt35e import (
     mt35e_unlock,
     probe_read_services,
     read_dtc_auto,
+    read_ecu_ident_80,
     read_flash,
     run_pre_steps,
     write_flash_download,
@@ -172,6 +173,9 @@ def _print_ident(ident: IdentificationResult) -> None:
         print(line)
     if ident.vin:
         print(f"  VIN: {ident.vin}")
+    if ident.shopcode:
+        date_txt = f"; дата программирования: {ident.programming_date}" if ident.programming_date else ""
+        print(f"  Shopcode: {ident.shopcode}{date_txt}")
     if ident.values:
         print(
             "  Похоже на MT35E/Delphi: "
@@ -378,6 +382,21 @@ def cmd_ident(args: argparse.Namespace) -> int:
         ident = identify_ecu(s.client, ids=ids)
         _print_ident(ident)
     return 0 if ident.values else 1
+
+
+def cmd_shopcode(args: argparse.Namespace) -> int:
+    with connected(args) as s:
+        info = read_ecu_ident_80(s.client)
+        print(f"VIN: {info.vin or '—'}")
+        print(f"Shopcode: {info.shopcode or '—'}")
+        print(f"Дата программирования: {info.programming_date or '—'}")
+        if not info.shopcode:
+            print(
+                "Shopcode не найден в ответе 1A 80 (ожидались 10 ASCII по смещению 17..26).",
+                file=sys.stderr,
+            )
+            return 1
+    return 0
 
 
 def cmd_dtc(args: argparse.Namespace) -> int:
@@ -1085,6 +1104,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_conn_args(p)
     p.add_argument("--ids", help="диапазон ID, например 80-9F (по умолчанию весь)")
     p.set_defaults(func=cmd_ident)
+
+    p = sub.add_parser("shopcode", help="прочитать Shopcode из ЭБУ (1A 80, только чтение)")
+    add_conn_args(p)
+    p.set_defaults(func=cmd_shopcode)
 
     p = sub.add_parser("dtc", help="чтение/очистка кодов неисправностей")
     add_conn_args(p)

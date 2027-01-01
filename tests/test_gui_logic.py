@@ -170,6 +170,8 @@ class PreflightReportTests(unittest.TestCase):
             ecu_summary="80=DELCO; 81=MT35E 2.1",
             vin="W0L0TEST000000001",
             ecu_error=None,
+            shopcode="T123456789",
+            prog_date="2026-12-31",
         )
         kw.update(overrides)
         return kw
@@ -183,6 +185,8 @@ class PreflightReportTests(unittest.TestCase):
         self.assertIn("✓ Питание: 13.75 В", text)
         self.assertIn("✓ ЭБУ: опознан как MT35E/Delphi", text)
         self.assertIn("VIN W0L0TEST000000001", text)
+        self.assertIn("✓ Shopcode (1A 80): T123456789", text)
+        self.assertIn("2026-12-31", text)
         self.assertIn("☐ SPS/Tech2Win закрыты", text)
         self.assertIn("☐ Зажигание ON", text)
         self.assertIn("Итог: безопасные проверки пройдены", text)
