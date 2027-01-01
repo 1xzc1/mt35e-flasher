@@ -194,10 +194,19 @@ def discover_j2534_dlls() -> list[J2534DllInfo]:
     return sorted(out, key=lambda x: (x.name.lower(), x.library.lower()))
 
 
+def is_chipsoft_info(info: J2534DllInfo) -> bool:
+    blob = f"{info.name} {info.vendor} {info.library}".lower()
+    return "chipsoft" in blob or "чипсофт" in blob
+
+
+def is_chipsoft_path(path: str | None) -> bool:
+    blob = str(path or "").lower()
+    return "chipsoft" in blob or "чипсофт" in blob
+
+
 def find_chipsoft_j2534_dll() -> J2534DllInfo | None:
     for info in discover_j2534_dlls():
-        blob = f"{info.name} {info.vendor} {info.library}".lower()
-        if "chipsoft" in blob or "чипсофт" in blob:
+        if is_chipsoft_info(info):
             return info
     return None
 
@@ -243,6 +252,7 @@ class J2534DllDevice:
 
     def __init__(self, dll_path: str | None = None, *, device_name: str | None = None) -> None:
         self._dll_path = self._resolve_dll(dll_path)
+        self.is_chipsoft = is_chipsoft_path(self._dll_path)
         self.label = self._dll_path
         self.model = "J2534"
         self.info = ""
@@ -266,6 +276,12 @@ class J2534DllDevice:
         self._closed = False
         self.info = self._read_version()
         self._dll_version = self.info
+        if not self.is_chipsoft:
+            log.warning(
+                "Выбран сторонний J2534 DLL %s — на MT35E не проверялся, использование на свой страх и риск "
+                "(приоритетный адаптер — CHIPSOFT J2534 Pro).",
+                self._dll_path,
+            )
 
     @staticmethod
     def _resolve_dll(dll_path: str | None) -> str:

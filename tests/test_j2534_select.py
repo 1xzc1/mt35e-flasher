@@ -9,11 +9,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mt35e_flasher.j2534 import J2534DllDevice, J2534DllInfo, pick_j2534_dll
+from mt35e_flasher.j2534 import (
+    J2534DllDevice,
+    J2534DllInfo,
+    is_chipsoft_info,
+    is_chipsoft_path,
+    pick_j2534_dll,
+)
 from mt35e_flasher.transport import TransportError
 
 
 class PickJ2534DllTests(unittest.TestCase):
+    def test_chipsoft_detection_helpers(self):
+        chip = J2534DllInfo("CHIPSOFT J2534", "C:/CHIPSOFT_J2534_Pro_Driver/j2534_interface.dll", "CHIPSOFT")
+        other = J2534DllInfo("Tactrix OpenPort 2.0", "C:/Tactrix/openport.dll", "Tactrix")
+        self.assertTrue(is_chipsoft_info(chip))
+        self.assertFalse(is_chipsoft_info(other))
+        self.assertTrue(is_chipsoft_path("C:/Program Files/CHIPSOFT/j2534_interface.dll"))
+        self.assertFalse(is_chipsoft_path("C:/Tactrix/openport.dll"))
+
     def test_explicit_path(self):
         self.assertTrue(
             pick_j2534_dll("/opt/j2534/vendor.dll", dlls=[], chipsoft=None, exists=lambda p: p == "/opt/j2534/vendor.dll")

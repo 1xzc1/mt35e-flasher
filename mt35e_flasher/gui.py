@@ -44,7 +44,7 @@ from .editor import (
     load_image_bytes,
 )
 from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
-from .j2534 import discover_j2534_dlls
+from .j2534 import discover_j2534_dlls, is_chipsoft_info
 from .kwp import format_hex
 from .live import (
     LIVE_CHANNELS,
@@ -250,7 +250,9 @@ class MT35EApp:
         self.mode_var = tk.StringVar(value="sim" if sim else "real")
         self.port_var = tk.StringVar(value=port or "")
         self.j2534_var = tk.StringVar(value=J2534_AUTO_LABEL)
+        self.j2534_note_var = tk.StringVar(value="")
         self._j2534_choices: dict[str, str] = {}
+        self._j2534_choice_chipsoft: dict[str, bool] = {}
         self.conn_status_var = tk.StringVar(value="Адаптер не подключён")
         self.ecu_status_var = tk.StringVar(value="ЭБУ: нет связи")
         self.voltage_var = tk.StringVar(value="Питание: —")
@@ -490,6 +492,15 @@ class MT35EApp:
         ttk.Label(conn, text="J2534 DLL:").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.j2534_combo = ttk.Combobox(conn, textvariable=self.j2534_var, state="readonly")
         self.j2534_combo.grid(row=2, column=2, columnspan=6, sticky="ew", pady=(6, 0))
+        self.j2534_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_j2534_note())
+        self.j2534_note_label = ttk.Label(
+            conn,
+            textvariable=self.j2534_note_var,
+            style="Subtitle.TLabel",
+            wraplength=1000,
+            justify="left",
+        )
+        self.j2534_note_label.grid(row=3, column=0, columnspan=8, sticky="w", pady=(3, 0))
 
         # Notebook
         nb = ttk.Notebook(root)
@@ -1464,17 +1475,23 @@ class MT35EApp:
             infos = []
         labels = [J2534_AUTO_LABEL, J2534_NATIVE_LABEL]
         choices: dict[str, str] = {}
+        chip_choices: dict[str, bool] = {}
         for info in infos:
             vendor = f" ({info.vendor})" if info.vendor else ""
-            label = f"J2534: {info.name}{vendor} — {Path(info.library).name}"
+            chip = is_chipsoft_info(info)
+            suffix = "" if chip else "  [сторонний — на свой страх и риск]"
+            label = f"J2534: {info.name}{vendor} — {Path(info.library).name}{suffix}"
             while label in choices:
                 label += " *"
             choices[label] = info.library
+            chip_choices[label] = chip
             labels.append(label)
         self._j2534_choices = choices
+        self._j2534_choice_chipsoft = chip_choices
         self.j2534_combo.configure(values=labels)
         if self.j2534_var.get() not in labels:
             self.j2534_var.set(J2534_AUTO_LABEL)
+        self._update_j2534_note()
         self._update_actions()
 
     def _on_mode_change(self) -> None:
@@ -2063,6 +2080,31 @@ class MT35EApp:
             return "dll", dll_path
         return "auto", None
 
+    def _selected_j2534_is_chipsoft(self) -> bool:
+        choice = self.j2534_var.get()
+        if choice in self._j2534_choice_chipsoft:
+            return self._j2534_choice_chipsoft[choice]
+        return True  # auto / native → приоритет CHIPSOFT
+
+    def _update_j2534_note(self) -> None:
+        mode, _path = self._selected_j2534()
+        if mode == "dll":
+            if self._selected_j2534_is_chipsoft():
+                self.j2534_note_var.set(
+                    "CHIPSOFT J2534 DLL — приоритетный проверенный адаптер."
+                )
+            else:
+                self.j2534_note_var.set(
+                    "⚠ Сторонний J2534-1 DLL: на MT35E не проверялся — подключение и запись "
+                    "только на свой страх и риск. Приоритет — CHIPSOFT J2534 Pro."
+                )
+        elif mode == "native":
+            self.j2534_note_var.set("Нативный USB CHIPSOFT (без J2534 DLL) — приоритетный режим.")
+        else:
+            self.j2534_note_var.set(
+                "Приоритет: CHIPSOFT J2534 Pro. Сторонние J2534-1 адаптеры — на свой страх и риск."
+            )
+
     def _on_connect(self) -> None:
         if self.session is not None or self.busy:
             return
@@ -2082,6 +2124,19 @@ class MT35EApp:
         if not sim and not use_j2534 and not port:
             messagebox.showwarning("Порт не выбран", "Выберите порт CHIPSOFT/COM-адаптера (кнопка ⟳ обновляет список).")
             return
+        if not sim and j_mode == "dll" and not self._selected_j2534_is_chipsoft():
+            if not messagebox.askyesno(
+                "Сторонний J2534 адаптер",
+                "Выбран сторонний J2534-1 DLL:\n"
+                f"{dll_path}\n\n"
+                "Он не проверялся на MT35E 2.1. Подключение и любая запись — только на свой страх и риск.\n"
+                "Приоритетный адаптер — CHIPSOFT J2534 Pro.\n\nПродолжить?",
+                icon="warning",
+            ):
+                self._append_log(
+                    "Подключение отменено: сторонний J2534 адаптер не подтверждён пользователем."
+                )
+                return
         self.conn_status_var.set("Подключение…")
         self.ecu_status_var.set("ЭБУ: инициализация K-line…")
         self.progress_text_var.set("Инициализация K-line…")

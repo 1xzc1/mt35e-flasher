@@ -565,6 +565,7 @@ def scenario_j2534_select() -> None:
         assert hasattr(app, "j2534_combo")
         assert app.j2534_var.get() == "Авто: CHIPSOFT J2534 → COM-порт"
         assert app._selected_j2534() == ("auto", None)
+        assert "Приоритет: CHIPSOFT" in app.j2534_note_var.get(), app.j2534_note_var.get()
         vals = list(app.j2534_combo.cget("values"))
         assert "COM-порт (нативный USB, без J2534)" in vals, vals
         from mt35e_flasher.j2534 import J2534DllInfo
@@ -580,14 +581,32 @@ def scenario_j2534_select() -> None:
         tactrix_label = next(v for v in vals if "Tactrix" in v)
         chip_label = next(v for v in vals if v.startswith("J2534:") and "CHIPSOFT" in v)
         assert "/fake" not in tactrix_label, tactrix_label
+        assert "сторонний" in tactrix_label and "страх и риск" in tactrix_label, tactrix_label
+        assert "сторонний" not in chip_label, chip_label
         app.j2534_var.set(tactrix_label)
         assert app._selected_j2534() == ("dll", "/fake/tactrix/openport.dll")
+        app._update_j2534_note()
+        assert "страх и риск" in app.j2534_note_var.get(), app.j2534_note_var.get()
+        # Connecting with a third-party DLL requires an explicit risk confirmation.
+        askyesno = mocks[3]
+        askyesno.reset_mock()
+        askyesno.return_value = False
+        app._on_connect()
+        assert askyesno.call_count == 1, askyesno.call_args
+        assert "страх и риск" in askyesno.call_args.args[1].lower(), askyesno.call_args
+        assert app.session is None and not app.busy
+        assert "отменено" in app.log_text.get("1.0", "end").lower()
         app.j2534_var.set(chip_label)
+        app._update_j2534_note()
         assert app._selected_j2534() == ("dll", "/fake/chipsoft/j2534_interface.dll")
+        assert "приоритетный" in app.j2534_note_var.get().lower(), app.j2534_note_var.get()
         app.j2534_var.set("COM-порт (нативный USB, без J2534)")
+        app._update_j2534_note()
         assert app._selected_j2534() == ("native", None)
         app.j2534_var.set("Авто: CHIPSOFT J2534 → COM-порт")
+        app._update_j2534_note()
         assert app._selected_j2534() == ("auto", None)
+        assert "Приоритет: CHIPSOFT" in app.j2534_note_var.get()
     finally:
         _close_app(app, patches)
 
