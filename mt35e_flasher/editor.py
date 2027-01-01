@@ -14,6 +14,8 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import json
+import os
 import re
 import time
 import zlib
@@ -50,6 +52,8 @@ FAN_STOCK_RAW: tuple[int, ...] = (199, 203, 202, 206, 205, 209, 205, 209)
 FAN_PRESET_STAGES_C: tuple[tuple[int, int], ...] = ((108, 105), (112, 109), (114, 111), (114, 111))
 FAN_MIN_TEMP_C = 40
 FAN_MAX_TEMP_C = 140
+FAN_PROFILES_FILENAME = "fan_profiles.json"
+FAN_PROFILES_ENV = "MT35E_FAN_PROFILES"
 
 # Stock EGR maps (zlib+base64, 510 bytes) used to restore EGR ON when the opened
 # file already has them zeroed (e.g. an EGR-off candidate).
@@ -116,6 +120,139 @@ class FanStageC:
     stage: int
     on_c: int
     off_c: int
+
+
+@dataclass(frozen=True)
+class FanProfile:
+    """Named set of four (on °C, off °C) fan threshold pairs."""
+
+    name: str
+    stages: tuple[tuple[int, int], ...]
+
+    def stages_text(self) -> str:
+        return " → ".join(f"{on}/{off}" for on, off in self.stages)
+
+
+def validate_fan_stages(stages: Sequence[Sequence[int]]) -> tuple[tuple[int, int], ...]:
+    """Validate four (on, off) temperature pairs; return normalized tuples."""
+    if len(stages) != FAN_STAGES:
+        raise ValueError(f"нужно {FAN_STAGES} ступени вентилятора")
+    out: list[tuple[int, int]] = []
+    for i, pair in enumerate(stages):
+        try:
+            on_c, off_c = int(pair[0]), int(pair[1])
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"ступень {i + 1}: нужны два целых значения °C") from exc
+        if on_c <= off_c:
+            raise ValueError(
+                f"ступень {i + 1}: температура включения ({on_c}) должна быть выше выключения ({off_c})"
+            )
+        try:
+            raw_for_ect(on_c)
+            raw_for_ect(off_c)
+        except ValueError as exc:
+            raise ValueError(f"ступень {i + 1}: {exc}") from exc
+        out.append((on_c, off_c))
+    return tuple(out)
+
+
+def default_fan_profiles_path() -> Path:
+    """Local JSON preset store (override with ``MT35E_FAN_PROFILES``)."""
+    env = os.environ.get(FAN_PROFILES_ENV, "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path(FAN_PROFILES_FILENAME)
+
+
+def _write_fan_profiles(path: Path, profiles: Sequence[FanProfile]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "profiles": [
+            {"name": p.name, "stages": [[on, off] for on, off in p.stages]}
+            for p in profiles
+        ],
+    }
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    tmp.replace(path)
+
+
+def load_fan_profiles(path: str | Path | None = None) -> list[FanProfile]:
+    """Load local JSON fan presets; missing file = no profiles."""
+    p = Path(path).expanduser() if path is not None else default_fan_profiles_path()
+    if not p.exists():
+        return []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"не удалось прочитать профили {p}: {exc}") from exc
+    if isinstance(raw, dict):
+        items = raw.get("profiles", [])
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError(f"{p}: ожидается JSON-объект с полем profiles")
+    if not isinstance(items, list):
+        raise ValueError(f"{p}: поле profiles должно быть списком")
+    by_name: dict[str, FanProfile] = {}
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"{p}: профиль #{idx + 1} должен быть объектом")
+        name = str(item.get("name", "")).strip()
+        if not name:
+            raise ValueError(f"{p}: профиль #{idx + 1} без названия")
+        stages_raw = item.get("stages")
+        if not isinstance(stages_raw, (list, tuple)):
+            raise ValueError(f"{p}: профиль «{name}» без поля stages")
+        try:
+            stages = validate_fan_stages(stages_raw)
+        except ValueError as exc:
+            raise ValueError(f"{p}: профиль «{name}»: {exc}") from exc
+        by_name[name.casefold()] = FanProfile(name=name, stages=stages)
+    return list(by_name.values())
+
+
+def save_fan_profile(
+    name: str,
+    stages: Sequence[Sequence[int]],
+    path: str | Path | None = None,
+) -> FanProfile:
+    """Save/replace a named fan preset in the local JSON file."""
+    clean = str(name).strip()
+    if not clean:
+        raise ValueError("название профиля не задано")
+    if len(clean) > 80:
+        raise ValueError("название профиля слишком длинное (максимум 80 символов)")
+    profile = FanProfile(name=clean, stages=validate_fan_stages(stages))
+    p = Path(path).expanduser() if path is not None else default_fan_profiles_path()
+    profiles = load_fan_profiles(p)
+    replaced = False
+    out: list[FanProfile] = []
+    for existing in profiles:
+        if existing.name.casefold() == clean.casefold():
+            out.append(profile)
+            replaced = True
+        else:
+            out.append(existing)
+    if not replaced:
+        out.append(profile)
+    _write_fan_profiles(p, out)
+    return profile
+
+
+def delete_fan_profile(name: str, path: str | Path | None = None) -> bool:
+    """Remove a named fan preset; return True if something was removed."""
+    key = str(name).strip().casefold()
+    p = Path(path).expanduser() if path is not None else default_fan_profiles_path()
+    profiles = load_fan_profiles(p)
+    kept = [profile for profile in profiles if profile.name.casefold() != key]
+    if len(kept) == len(profiles):
+        return False
+    _write_fan_profiles(p, kept)
+    return True
 
 
 class FirmwareEditor:
@@ -195,9 +332,9 @@ class FirmwareEditor:
         maps_zero = self._egr_maps_zero()
         masks_zero = self._egr_masks_zero()
         if maps_zero and masks_zero:
-            return ToggleState(False, "EGR отключён: карты открытия и маски P0400/P1405 обнулены")
+            return ToggleState(False, "EGR отключён: карты и маски P0400/P1405 обнулены")
         if not maps_zero and not masks_zero:
-            return ToggleState(True, "EGR активен: карты открытия и маски P0400/P1405 на месте")
+            return ToggleState(True, "EGR активен: карты и маски P0400/P1405 на месте")
         parts = []
         parts.append("карты открытия обнулены" if maps_zero else "карты открытия не нулевые")
         parts.append("маски DTC обнулены" if masks_zero else "маски DTC не нулевые")
@@ -311,9 +448,9 @@ class FirmwareEditor:
         maps_zero = all(b == 0 for start, end in EGR_MAP_RANGES for b in data[start:end])
         masks_zero = all(bytes(data[off : off + 2]) == b"\x00\x00" for off in EGR_MASK_WORDS)
         if maps_zero and masks_zero:
-            return ToggleState(False, "EGR отключён: карты открытия и маски P0400/P1405 обнулены")
+            return ToggleState(False, "EGR отключён: карты и маски P0400/P1405 обнулены")
         if not maps_zero and not masks_zero:
-            return ToggleState(True, "EGR активен: карты открытия и маски P0400/P1405 на месте")
+            return ToggleState(True, "EGR активен: карты и маски P0400/P1405 на месте")
         return ToggleState(None, "EGR: смешанное состояние")
 
     @staticmethod

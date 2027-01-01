@@ -26,3 +26,7 @@ mt35e_flasher/local_config.py
 # Local live ECU backups and identifier dumps (VIN/shopcode, never publish)
 backups/
 *_ident.json
+
+# Local user fan-threshold presets (Editor tab)
+fan_profiles.json
+fan_profiles.json.part

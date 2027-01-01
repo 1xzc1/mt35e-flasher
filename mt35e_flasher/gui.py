@@ -40,9 +40,15 @@ from .editor import (
     FAN_MAX_TEMP_C,
     FAN_MIN_TEMP_C,
     FAN_STAGES,
+    FanProfile,
     FirmwareEditor,
     default_edited_path,
+    default_fan_profiles_path,
+    delete_fan_profile,
+    load_fan_profiles,
     load_image_bytes,
+    save_fan_profile,
+    validate_fan_stages,
 )
 from .backup import make_live_backup
 from .compat import check_software_compat
@@ -339,6 +345,8 @@ class MT35EApp:
         self._editor_bg = "#f0f0f0"
         self._editor_locked_switches: list[ToggleSwitch] = []
         self._editor_spinboxes: list[ttk.Spinbox] = []
+        self.fan_profiles_path = default_fan_profiles_path()
+        self._fan_profiles: list[FanProfile] = []
         self._donation_window: tk.Toplevel | None = None
         self._donation_link = ""
         self._donation_link_label: tk.Label | None = None
@@ -449,6 +457,32 @@ class MT35EApp:
         style.configure("Ok.TLabel", foreground="#7EE787" if dark else "#166534")
         style.configure("Section.TLabelframe.Label", font=("Helvetica", 12, "bold"))
         style.configure("Action.TButton", padding=(10, 4))
+        style.configure("Compact.TButton", padding=(4, 1))
+        # Real-write vs simulator: prominent button colours (best effort on Aqua).
+        style.configure(
+            "RealWrite.TButton",
+            padding=(10, 5),
+            background="#B91C1C",
+            foreground="#FFFFFF",
+            font=("Helvetica", 11, "bold"),
+        )
+        style.map(
+            "RealWrite.TButton",
+            background=[("disabled", "#9CA3AF"), ("active", "#991B1B"), ("!disabled", "#B91C1C")],
+            foreground=[("disabled", "#F3F4F6"), ("!disabled", "#FFFFFF")],
+        )
+        style.configure(
+            "SimWrite.TButton",
+            padding=(10, 5),
+            background="#15803D",
+            foreground="#FFFFFF",
+            font=("Helvetica", 11, "bold"),
+        )
+        style.map(
+            "SimWrite.TButton",
+            background=[("disabled", "#9CA3AF"), ("active", "#166534"), ("!disabled", "#15803D")],
+            foreground=[("disabled", "#F3F4F6"), ("!disabled", "#FFFFFF")],
+        )
         style.configure("RowTitle.TLabel", font=("Helvetica", 12, "bold"), foreground=fg)
         style.configure("RowSub.TLabel", foreground=muted)
         style.configure("EditorFile.TLabel", font=("Helvetica", 12, "bold"), foreground=fg)
@@ -456,7 +490,7 @@ class MT35EApp:
     def _build_ui(self) -> None:
         root = self.root
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(2, weight=1)
+        root.rowconfigure(3, weight=1)
 
         # Header
         header = ttk.Frame(root, padding=(16, 12, 16, 4))
@@ -476,9 +510,24 @@ class MT35EApp:
         )
         self.btn_donate.grid(row=1, column=1, sticky="e", pady=(2, 0))
 
+        # Mode banner: real ECU write warning (red) vs simulator (green).
+        self.mode_banner_var = tk.StringVar(value="")
+        self.mode_banner = tk.Label(
+            root,
+            textvariable=self.mode_banner_var,
+            font=("Helvetica", 13, "bold"),
+            fg="#FFFFFF",
+            bg="#B91C1C",
+            padx=14,
+            pady=8,
+            anchor="w",
+            justify="left",
+        )
+        self.mode_banner.grid(row=1, column=0, sticky="ew", padx=16, pady=(6, 0))
+
         # Connection bar
         conn = ttk.LabelFrame(root, text=" Адаптер ", padding=(10, 8))
-        conn.grid(row=1, column=0, sticky="ew", padx=16, pady=(6, 6))
+        conn.grid(row=2, column=0, sticky="ew", padx=16, pady=(6, 6))
         conn.columnconfigure(5, weight=1)
 
         self.rb_real = ttk.Radiobutton(
@@ -520,12 +569,12 @@ class MT35EApp:
 
         # Notebook
         nb = ttk.Notebook(root)
-        nb.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 6))
+        nb.grid(row=3, column=0, sticky="nsew", padx=16, pady=(0, 6))
         self.notebook = nb
         self.tab_ecu = ttk.Frame(nb, padding=12)
         self.tab_live = ttk.Frame(nb, padding=12)
         self.tab_mt35e = ttk.Frame(nb, padding=12)
-        self.tab_editor = ttk.Frame(nb, padding=12)
+        self.tab_editor = ttk.Frame(nb, padding=8)
         self.tab_flash = ttk.Frame(nb, padding=12)
         self.tab_log = ttk.Frame(nb, padding=12)
         nb.add(self.tab_ecu, text="  ЭБУ: идентификация и ошибки  ")
@@ -543,7 +592,7 @@ class MT35EApp:
 
         # Bottom status
         bottom = ttk.Frame(root, padding=(16, 2, 16, 8))
-        bottom.grid(row=3, column=0, sticky="ew")
+        bottom.grid(row=4, column=0, sticky="ew")
         bottom.columnconfigure(1, weight=1)
         ttk.Label(bottom, textvariable=self.voltage_var).grid(row=0, column=0, sticky="w")
         ttk.Label(bottom, textvariable=self.progress_text_var).grid(row=0, column=2, sticky="e")
@@ -1044,7 +1093,7 @@ class MT35EApp:
         ).pack(side="left", padx=(12, 0))
 
         info = ttk.Frame(f)
-        info.grid(row=1, column=0, sticky="ew", pady=(8, 6))
+        info.grid(row=1, column=0, sticky="ew", pady=(6, 4))
         info.columnconfigure(0, weight=1)
         ttk.Label(info, textvariable=self.editor_file_var, style="EditorFile.TLabel").grid(
             row=0, column=0, sticky="w"
@@ -1086,7 +1135,7 @@ class MT35EApp:
         )
         for idx, (key, title, subtitle, locked) in enumerate(systems):
             row = ttk.Frame(left)
-            row.grid(row=idx, column=0, sticky="ew", pady=(0, 8))
+            row.grid(row=idx, column=0, sticky="ew", pady=(0, 4))
             row.columnconfigure(1, weight=1)
             sw = ToggleSwitch(
                 row,
@@ -1126,16 +1175,16 @@ class MT35EApp:
                 row,
                 textvariable=detail_var,
                 style="Subtitle.TLabel",
-                wraplength=430,
+                wraplength=370,
                 justify="left",
             ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(1, 0))
 
         ttk.Label(
             left,
-            text="Показаны фактические состояния из открытого файла. Изменения применяются в памяти; "
-            "при сохранении пересчитывается внутренняя КС, все остальные байты остаются как были.",
+            text="Показаны фактические состояния файла; изменения — в памяти, КС пересчитывается "
+            "при сохранении, остальные байты не меняются.",
             style="Subtitle.TLabel",
-            wraplength=480,
+            wraplength=470,
             justify="left",
         ).grid(row=len(systems), column=0, sticky="w", pady=(2, 0))
 
@@ -1149,13 +1198,14 @@ class MT35EApp:
         )
         ttk.Label(
             right,
-            text="Таблица H: 4 ступени, пары [выкл, вкл]. Остальные таблицы вентилятора (L/X, кондиционер) не меняются.",
+            text="Таблица H: ступени [выкл, вкл], вкл > выкл. Наш профиль: "
+            "108/105 → 112/109 → 114/111 °C.",
             style="Subtitle.TLabel",
-            wraplength=440,
+            wraplength=470,
             justify="left",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 6))
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 4))
         fans_buttons = ttk.Frame(right)
-        fans_buttons.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        fans_buttons.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 6))
         self.btn_editor_fan_preset = ttk.Button(
             fans_buttons,
             text="Наш профиль 108/105",
@@ -1172,48 +1222,93 @@ class MT35EApp:
         )
         self.btn_editor_fan_stock.pack(side="left", padx=(8, 0))
 
-        ttk.Label(right, text="Ступень", style="RowSub.TLabel").grid(row=3, column=0, sticky="w")
-        ttk.Label(right, text="Вкл, °C", style="RowSub.TLabel").grid(row=3, column=1, sticky="w", padx=(10, 0))
-        ttk.Label(right, text="Выкл, °C", style="RowSub.TLabel").grid(row=3, column=2, sticky="w", padx=(10, 0))
-        for i in range(FAN_STAGES):
-            on_var, off_var = self.editor_fan_vars[i]
-            ttk.Label(right, text=f"Ступень {i + 1}").grid(row=4 + i, column=0, sticky="w", pady=2)
-            on_spin = ttk.Spinbox(
-                right,
-                from_=FAN_MIN_TEMP_C,
-                to=FAN_MAX_TEMP_C,
-                increment=1,
-                width=6,
-                textvariable=on_var,
-                state="disabled",
+        # 4 stages in two compact groups of two (saves vertical space).
+        stages_frame = ttk.Frame(right)
+        stages_frame.grid(row=3, column=0, columnspan=3, sticky="ew")
+        for group in range(2):
+            base = group * 3
+            pad_left = 0 if group == 0 else 14
+            ttk.Label(stages_frame, text="Ступень", style="RowSub.TLabel").grid(
+                row=0, column=base, sticky="w", padx=(pad_left, 0)
             )
-            on_spin.grid(row=4 + i, column=1, sticky="w", padx=(10, 0), pady=2)
-            off_spin = ttk.Spinbox(
-                right,
-                from_=FAN_MIN_TEMP_C,
-                to=FAN_MAX_TEMP_C,
-                increment=1,
-                width=6,
-                textvariable=off_var,
-                state="disabled",
+            ttk.Label(stages_frame, text="Вкл, °C", style="RowSub.TLabel").grid(
+                row=0, column=base + 1, sticky="w", padx=(6, 0)
             )
-            off_spin.grid(row=4 + i, column=2, sticky="w", padx=(10, 0), pady=2)
-            self._editor_spinboxes.extend([on_spin, off_spin])
+            ttk.Label(stages_frame, text="Выкл, °C", style="RowSub.TLabel").grid(
+                row=0, column=base + 2, sticky="w", padx=(6, 0)
+            )
+            for j in range(2):
+                i = group * 2 + j
+                on_var, off_var = self.editor_fan_vars[i]
+                ttk.Label(stages_frame, text=f"Ступень {i + 1}").grid(
+                    row=1 + j, column=base, sticky="w", pady=1, padx=(pad_left, 0)
+                )
+                on_spin = ttk.Spinbox(
+                    stages_frame,
+                    from_=FAN_MIN_TEMP_C,
+                    to=FAN_MAX_TEMP_C,
+                    increment=1,
+                    width=5,
+                    textvariable=on_var,
+                    state="disabled",
+                )
+                on_spin.grid(row=1 + j, column=base + 1, sticky="w", padx=(6, 0), pady=1)
+                off_spin = ttk.Spinbox(
+                    stages_frame,
+                    from_=FAN_MIN_TEMP_C,
+                    to=FAN_MAX_TEMP_C,
+                    increment=1,
+                    width=5,
+                    textvariable=off_var,
+                    state="disabled",
+                )
+                off_spin.grid(row=1 + j, column=base + 2, sticky="w", padx=(6, 0), pady=1)
+                self._editor_spinboxes.extend([on_spin, off_spin])
         self.btn_editor_fan_apply = ttk.Button(
             right,
             text="Применить свои значения",
             command=self._editor_apply_custom_fan,
             state="disabled",
         )
-        self.btn_editor_fan_apply.grid(row=4 + FAN_STAGES, column=0, columnspan=3, sticky="w", pady=(8, 4))
-        ttk.Label(
-            right,
-            text="Температура включения должна быть выше температуры выключения (гистерезис). "
-            "Наш профиль: 1 — 108/105, 2 — 112/109, 3 — 114/111, 4 — 114/111 °C.",
-            style="Subtitle.TLabel",
-            wraplength=440,
-            justify="left",
-        ).grid(row=5 + FAN_STAGES, column=0, columnspan=3, sticky="w")
+        self.btn_editor_fan_apply.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 2))
+
+        prof_box = ttk.Frame(right)
+        prof_box.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 2))
+        prof_box.columnconfigure(1, weight=1)
+        ttk.Label(prof_box, text="Профили:", style="RowSub.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 5)
+        )
+        self.editor_profile_var = tk.StringVar(value="")
+        self.editor_profiles_combo = ttk.Combobox(
+            prof_box,
+            textvariable=self.editor_profile_var,
+            state="disabled",
+            values=[],
+            width=14,
+        )
+        self.editor_profiles_combo.grid(row=0, column=1, sticky="ew", padx=(0, 5))
+        self.btn_editor_profile_load = ttk.Button(
+            prof_box,
+            text="Загрузить",
+            command=self._editor_load_profile,
+            state="disabled",
+        )
+        self.btn_editor_profile_load.grid(row=0, column=2, sticky="e")
+        self.btn_editor_profile_save = ttk.Button(
+            prof_box,
+            text="Сохранить текущие пороги как профиль…",
+            command=self._editor_save_profile,
+            state="disabled",
+        )
+        self.btn_editor_profile_save.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.btn_editor_profile_delete = ttk.Button(
+            prof_box,
+            text="Удалить",
+            command=self._editor_delete_profile,
+            state="disabled",
+        )
+        self.btn_editor_profile_delete.grid(row=1, column=2, sticky="e", pady=(4, 0))
+        self._editor_refresh_profiles()
         self._editor_refresh_all()
 
     def _build_flash_tab(self) -> None:
@@ -1582,11 +1677,22 @@ class MT35EApp:
     def _update_mode_widgets(self) -> None:
         sim = self.mode_var.get() == "sim"
         if sim:
+            self.mode_banner_var.set(
+                "● СИМУЛЯТОР — реальный ЭБУ не затрагивается · подключение и запись только виртуальные"
+            )
+            self.mode_banner.configure(bg="#15803D", fg="#FFFFFF")
+            self.root.title("MT35E Flasher — СИМУЛЯТОР")
             self.conn_status_var.set("Режим симулятора: адаптер не требуется")
             self.voltage_var.set("Питание: 13.80 В (симулятор)")
-        elif self.session is None:
-            self.conn_status_var.set("Адаптер не подключён")
-            self.voltage_var.set("Питание: —")
+        else:
+            self.mode_banner_var.set(
+                "⚠ РЕАЛЬНЫЙ ЭБУ — ЗАПИСЬ ВО ФЛЕШ · зажигание ON, стабильное питание 13.8–14.2 В"
+            )
+            self.mode_banner.configure(bg="#B91C1C", fg="#FFFFFF")
+            self.root.title("MT35E Flasher — РЕАЛЬНЫЙ ЭБУ")
+            if self.session is None:
+                self.conn_status_var.set("Адаптер не подключён")
+                self.voltage_var.set("Питание: —")
 
     def _browse_read_path(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1893,7 +1999,18 @@ class MT35EApp:
                 text += "\n" + "\n".join("Внимание: " + w for w in rd.warnings)
         self.prog_ready_var.set(text)
         can = bool(self.session is not None and not self.busy and rd.ok)
-        self.btn_program.configure(state="normal" if can else "disabled")
+        if self.mode_var.get() == "real":
+            self.btn_program.configure(
+                text="⚠ Прошить MT35E (РЕАЛЬНЫЙ ЭБУ)…",
+                style="RealWrite.TButton",
+                state="normal" if can else "disabled",
+            )
+        else:
+            self.btn_program.configure(
+                text="Прошить MT35E (симулятор)…",
+                style="SimWrite.TButton",
+                state="normal" if can else "disabled",
+            )
 
     def _do_unlock(self) -> None:
         session = self._require_session()
@@ -2855,12 +2972,46 @@ class MT35EApp:
         if badge is not None:
             badge.configure(text=text, bg=bg, fg=fg)
 
+    def _editor_update_profile_states(self) -> None:
+        if not hasattr(self, "btn_editor_profile_save"):
+            return
+        enabled = self.editor is not None
+        has_profiles = bool(self._fan_profiles)
+        self.btn_editor_profile_save.configure(state="normal" if enabled else "disabled")
+        list_state = "normal" if (enabled and has_profiles) else "disabled"
+        self.btn_editor_profile_load.configure(state=list_state)
+        self.btn_editor_profile_delete.configure(state=list_state)
+        self.editor_profiles_combo.configure(
+            state="readonly" if (enabled and has_profiles) else "disabled"
+        )
+
+    def _editor_refresh_profiles(self, select: str | None = None) -> None:
+        if not hasattr(self, "editor_profiles_combo"):
+            return
+        try:
+            profiles = load_fan_profiles(self.fan_profiles_path)
+        except ValueError as exc:
+            profiles = []
+            self._append_log(f"Редактор: профили вентилятора не загружены — {exc}")
+        self._fan_profiles = profiles
+        names = [p.name for p in profiles]
+        self.editor_profiles_combo.configure(values=names)
+        current = (select or self.editor_profile_var.get() or "").strip()
+        if current in names:
+            self.editor_profile_var.set(current)
+        elif names:
+            self.editor_profile_var.set(names[0])
+        else:
+            self.editor_profile_var.set("")
+        self._editor_update_profile_states()
+
     def _editor_set_controls_enabled(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
         self.btn_editor_save.configure(state=state)
         self.btn_editor_fan_preset.configure(state=state)
         self.btn_editor_fan_stock.configure(state=state)
         self.btn_editor_fan_apply.configure(state=state)
+        self._editor_update_profile_states()
         for spin in self._editor_spinboxes:
             spin.configure(state=state)
         for key in ("egr", "e2"):
@@ -2889,10 +3040,10 @@ class MT35EApp:
                 else:
                     self._editor_set_badge(key, "Н/Д", "na")
             self.editor_sys_detail_vars["twinport"].set(
-                "Не подтверждено для x0900001: карты/флаги не найдены — не изменяется."
+                "Для x0900001 не подтверждено — не изменяется."
             )
             self.editor_sys_detail_vars["evap"].set(
-                "Не подтверждено для x0900001: управление не найдено — не изменяется."
+                "Для x0900001 не подтверждено — не изменяется."
             )
             for on_var, off_var in self.editor_fan_vars:
                 on_var.set("")
@@ -2935,11 +3086,11 @@ class MT35EApp:
             self.editor_sys_detail_vars[key].set(state.detail)
         self._editor_set_badge("twinport", "Н/Д", "na")
         self.editor_sys_detail_vars["twinport"].set(
-            "Не подтверждено для x0900001: карты/флаги не найдены — не изменяется."
+            "Для x0900001 не подтверждено — не изменяется."
         )
         self._editor_set_badge("evap", "Н/Д", "na")
         self.editor_sys_detail_vars["evap"].set(
-            "Не подтверждено для x0900001: управление не найдено — не изменяется."
+            "Для x0900001 не подтверждено — не изменяется."
         )
 
         self.editor_fan_profile_var.set(f"Профиль: {ed.fan_profile()}")
@@ -3033,6 +3184,95 @@ class MT35EApp:
         self._editor_refresh_all()
         values = ", ".join(f"С{s.stage} {s.on_c}/{s.off_c}" for s in ed.fan_stages())
         self._append_log(f"[OK] Редактор: свои пороги вентилятора применены ({values} °C) — выполнено")
+
+    def _editor_selected_profile(self) -> FanProfile | None:
+        name = self.editor_profile_var.get().strip()
+        for profile in self._fan_profiles:
+            if profile.name == name:
+                return profile
+        return None
+
+    def _editor_load_profile(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        profile = self._editor_selected_profile()
+        if profile is None:
+            messagebox.showwarning(
+                "Профиль не выбран", "Выберите профиль в списке «Мои профили»."
+            )
+            return
+        try:
+            ed.set_fan_custom(profile.stages)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка профиля вентилятора", str(exc))
+            self._append_log(f"Редактор: профиль «{profile.name}» не загружен — {exc}")
+            return
+        self._editor_refresh_all()
+        self._append_log(
+            f"[OK] Редактор: загружен профиль вентилятора «{profile.name}» "
+            f"({profile.stages_text()} °C) — выполнено"
+        )
+
+    def _editor_save_profile(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        stages: list[tuple[int, int]] = []
+        try:
+            for on_var, off_var in self.editor_fan_vars:
+                stages.append((int(on_var.get().strip()), int(off_var.get().strip())))
+            stages = list(validate_fan_stages(stages))
+        except ValueError as exc:
+            messagebox.showerror("Неверные пороги вентилятора", str(exc))
+            return
+        initial = self.editor_profile_var.get().strip() or "Термостат 92 °C"
+        name = simpledialog.askstring(
+            "Сохранить профиль вентилятора",
+            "Название профиля (например, «Термостат 92 °C»):",
+            initialvalue=initial,
+            parent=self.root,
+        )
+        if name is None:
+            return
+        name = name.strip()
+        if not name:
+            messagebox.showwarning(
+                "Название профиля", "Название профиля не может быть пустым."
+            )
+            return
+        try:
+            profile = save_fan_profile(name, stages, self.fan_profiles_path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка сохранения профиля", str(exc))
+            self._append_log(f"Редактор: профиль вентилятора не сохранён — {exc}")
+            return
+        self._editor_refresh_profiles(select=profile.name)
+        self._append_log(
+            f"[OK] Редактор: профиль вентилятора «{profile.name}» "
+            f"({profile.stages_text()} °C) сохранён в {self.fan_profiles_path} — выполнено"
+        )
+
+    def _editor_delete_profile(self) -> None:
+        profile = self._editor_selected_profile()
+        if profile is None:
+            return
+        if not messagebox.askyesno(
+            "Удалить профиль?",
+            f"Удалить профиль «{profile.name}» из {self.fan_profiles_path}?",
+        ):
+            return
+        try:
+            removed = delete_fan_profile(profile.name, self.fan_profiles_path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка удаления профиля", str(exc))
+            self._append_log(f"Редактор: профиль вентилятора не удалён — {exc}")
+            return
+        self._editor_refresh_profiles()
+        suffix = "" if removed else " (не найден в файле)"
+        self._append_log(
+            f"[OK] Редактор: профиль вентилятора «{profile.name}» удалён{suffix} — выполнено"
+        )
 
     def _editor_save_as(self) -> None:
         ed = self.editor

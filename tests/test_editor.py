@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,9 +13,14 @@ from mt35e_flasher.editor import (
     FAN_STOCK_RAW,
     FirmwareEditor,
     default_edited_path,
+    default_fan_profiles_path,
+    delete_fan_profile,
     ect_from_raw,
+    load_fan_profiles,
     load_image_bytes,
     raw_for_ect,
+    save_fan_profile,
+    validate_fan_stages,
 )
 from mt35e_flasher.firmware import FirmwareError
 from mt35e_flasher.mt35e import mt35e_fix_calibration_checksum, mt35e_verify_calibration_checksum
@@ -189,6 +195,81 @@ class EditorTests(unittest.TestCase):
         self.assertIn("Вентилятор: без изменений (Стоковый профиль", report)
         self.assertIn("Внутренняя КС: 8AC6 -> 8AC6", report)
         self.assertIn("Изменения байт: нет", report)
+
+    def test_fan_profile_store_roundtrip(self):
+        stages_92 = [(95, 92), (100, 97), (105, 102), (108, 105)]
+        stages_88 = [(91, 88), (96, 93), (101, 98), (104, 101)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            self.assertEqual(load_fan_profiles(path), [])
+            saved = save_fan_profile("Термостат 92 °C", stages_92, path)
+            self.assertEqual(saved.name, "Термостат 92 °C")
+            self.assertEqual(saved.stages, tuple(tuple(x) for x in stages_92))
+            self.assertEqual(saved.stages_text(), "95/92 → 100/97 → 105/102 → 108/105")
+            save_fan_profile("Термостат 88 °C", stages_88, path)
+            loaded = load_fan_profiles(path)
+            self.assertEqual([p.name for p in loaded], ["Термостат 92 °C", "Термостат 88 °C"])
+            self.assertEqual(loaded[0].stages, tuple(tuple(x) for x in stages_92))
+            self.assertEqual(loaded[1].stages, tuple(tuple(x) for x in stages_88))
+
+            # Same name (case-insensitive) replaces the preset in place.
+            save_fan_profile("термостат 92 °C", [(96, 93), (100, 97), (105, 102), (108, 105)], path)
+            loaded = load_fan_profiles(path)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0].name, "термостат 92 °C")
+            self.assertEqual(loaded[0].stages[0], (96, 93))
+
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["version"], 1)
+            self.assertEqual(raw["profiles"][0]["name"], "термостат 92 °C")
+            self.assertEqual(raw["profiles"][0]["stages"][0], [96, 93])
+
+            self.assertTrue(delete_fan_profile("ТЕРМОСТАТ 88 °C", path))
+            self.assertEqual([p.name for p in load_fan_profiles(path)], ["термостат 92 °C"])
+            self.assertFalse(delete_fan_profile("Нет такого", path))
+
+    def test_fan_profile_validation_and_errors(self):
+        stages = [(95, 92), (100, 97), (105, 102), (108, 105)]
+        self.assertEqual(validate_fan_stages(stages), tuple(tuple(x) for x in stages))
+        with self.assertRaises(ValueError):
+            validate_fan_stages(stages[:3])
+        with self.assertRaises(ValueError):
+            validate_fan_stages([(92, 95), (100, 97), (105, 102), (108, 105)])
+        with self.assertRaises(ValueError):
+            validate_fan_stages([(141, 138), (100, 97), (105, 102), (108, 105)])
+        with self.assertRaises(ValueError):
+            validate_fan_stages([(95, 92), (100, 97), (105, 102), ("x", 105)])  # type: ignore[list-item]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            with self.assertRaises(ValueError):
+                save_fan_profile("   ", stages, path)
+            with self.assertRaises(ValueError):
+                save_fan_profile("x" * 81, stages, path)
+            path.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(ValueError) as cm:
+                load_fan_profiles(path)
+            self.assertIn("не удалось прочитать профили", str(cm.exception))
+            path.write_text(json.dumps({"profiles": [{"name": "bad", "stages": [[92, 95]]}]}), encoding="utf-8")
+            with self.assertRaises(ValueError) as cm:
+                load_fan_profiles(path)
+            self.assertIn("bad", str(cm.exception))
+            path.write_text(json.dumps([{"name": "ok", "stages": stages}]), encoding="utf-8")
+            self.assertEqual([p.name for p in load_fan_profiles(path)], ["ok"])
+
+    def test_fan_profiles_default_path_env_override(self):
+        import os
+
+        old = os.environ.get("MT35E_FAN_PROFILES")
+        try:
+            os.environ.pop("MT35E_FAN_PROFILES", None)
+            self.assertEqual(default_fan_profiles_path(), Path("fan_profiles.json"))
+            os.environ["MT35E_FAN_PROFILES"] = "/tmp/custom_profiles.json"
+            self.assertEqual(default_fan_profiles_path(), Path("/tmp/custom_profiles.json"))
+        finally:
+            if old is None:
+                os.environ.pop("MT35E_FAN_PROFILES", None)
+            else:
+                os.environ["MT35E_FAN_PROFILES"] = old
 
     def test_load_bad_images_rejected(self):
         with self.assertRaises(FirmwareError):

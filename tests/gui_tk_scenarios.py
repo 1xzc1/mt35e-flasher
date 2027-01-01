@@ -91,6 +91,12 @@ def scenario_real() -> None:
         assert "KWP2000 (эксперим.)" not in tabs, tabs
         assert "Терминал и журнал" in tabs, tabs
         assert tabs.index("Live данные") < tabs.index("Прошивка MT35E") < tabs.index("Терминал и журнал"), tabs
+        # Real-hardware mode: red banner, window title and write button warning.
+        assert "РЕАЛЬНЫЙ ЭБУ — ЗАПИСЬ ВО ФЛЕШ" in app.mode_banner_var.get(), app.mode_banner_var.get()
+        assert app.mode_banner.cget("bg") == "#B91C1C", app.mode_banner.cget("bg")
+        assert "РЕАЛЬНЫЙ ЭБУ" in app.root.title(), app.root.title()
+        assert "РЕАЛЬНЫЙ ЭБУ" in app.btn_program.cget("text"), app.btn_program.cget("text")
+        assert app.btn_program.cget("style") == "RealWrite.TButton", app.btn_program.cget("style")
 
         app.expert_var.set(True)
         app._on_expert_change()
@@ -114,6 +120,12 @@ def scenario_sim() -> None:
         tabs = _tabs(app)
         assert "Прошивка MT35E" in tabs, tabs
         assert "KWP2000 (эксперим.)" in tabs, tabs
+        # Simulator mode: green banner, title and write button label.
+        assert "СИМУЛЯТОР" in app.mode_banner_var.get(), app.mode_banner_var.get()
+        assert app.mode_banner.cget("bg") == "#15803D", app.mode_banner.cget("bg")
+        assert "СИМУЛЯТОР" in app.root.title(), app.root.title()
+        assert "симулятор" in app.btn_program.cget("text"), app.btn_program.cget("text")
+        assert app.btn_program.cget("style") == "SimWrite.TButton", app.btn_program.cget("style")
         assert str(app.btn_unlock.cget("state")) == "disabled"
         assert str(app.btn_image_check.cget("state")) == "normal"
         if STOCK.exists():
@@ -528,6 +540,36 @@ def scenario_editor() -> None:
         assert [(s.on_c, s.off_c) for s in app.editor.fan_stages()] == [
             (108, 105), (112, 109), (114, 111), (114, 111)
         ]
+
+        # Local JSON fan presets: save current thresholds, load, delete.
+        import json as _json
+
+        assert app.fan_profiles_path == Path("fan_profiles.json")
+        with mock.patch(
+            "mt35e_flasher.gui.simpledialog.askstring", return_value="Термостат 92 °C"
+        ):
+            app._editor_save_profile()
+        app.root.update()
+        assert app.fan_profiles_path.exists(), "fan_profiles.json not created"
+        stored = _json.loads(app.fan_profiles_path.read_text(encoding="utf-8"))
+        assert stored["profiles"][0]["name"] == "Термостат 92 °C", stored
+        assert stored["profiles"][0]["stages"][0] == [108, 105], stored
+        assert "Термостат 92 °C" in app.editor_profiles_combo.cget("values")
+        assert "сохранён" in app.log_text.get("1.0", "end")
+        app._editor_apply_stock_fan()
+        assert [(s.on_c, s.off_c) for s in app.editor.fan_stages()][0] == (111, 108)
+        app.editor_profile_var.set("Термостат 92 °C")
+        app._editor_load_profile()
+        app.root.update()
+        assert [(s.on_c, s.off_c) for s in app.editor.fan_stages()] == [
+            (108, 105), (112, 109), (114, 111), (114, 111)
+        ], app.editor.fan_stages()
+        assert "загружен профиль вентилятора «Термостат 92 °C»" in app.log_text.get("1.0", "end")
+        with mock.patch("mt35e_flasher.gui.messagebox.askyesno", return_value=True):
+            app._editor_delete_profile()
+        app.root.update()
+        assert _json.loads(app.fan_profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+        assert "удалён" in app.log_text.get("1.0", "end")
 
         # Saving writes a new file with a valid checksum; original untouched.
         saved = Path.cwd() / "combo_edited.bin"
