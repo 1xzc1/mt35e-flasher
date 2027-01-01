@@ -62,6 +62,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_gui_can_start_on_live_tab(self):
         self._run_scenario("live")
 
+    def test_program_wizard_sim_flow(self):
+        self._run_scenario("wizard")
+
 
 if __name__ == "__main__":
     unittest.main()

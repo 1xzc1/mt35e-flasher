@@ -251,7 +251,103 @@ def scenario_live_initial() -> None:
         _close_app(app, patches)
 
 
-_SCENARIOS = {"real": scenario_real, "sim": scenario_sim, "live": scenario_live_initial}
+def scenario_wizard() -> None:
+    app, patches, mocks = _open_app(sim=True)
+    showerror, showinfo, askyesno = mocks[0], mocks[1], mocks[3]
+    try:
+        # The main tab contains a sub-notebook with the step-by-step wizard.
+        app.mt35e_sub_nb.select(app.tab_program_wizard)
+        app.root.update()
+        assert "Мастер прошивки" in app.mt35e_sub_nb.tab(app.tab_program_wizard, "text")
+        assert str(app.btn_program.cget("state")) == "disabled"
+        assert app.prog_check_buttons[0].instate(["disabled"])
+
+        if not STOCK.exists():
+            raise AssertionError("стоковый дамп отсутствует")
+        app.image_path_var.set(str(STOCK))
+        app._do_image_check()
+        app.root.update()
+        summary = app.prog_image_summary_var.get()
+        assert "491520" in summary and "sum16 133E" in summary and "КС OK" in summary, summary
+
+        # Connect to simulator; VIN/shopcode/date fields become editable.
+        app._on_connect()
+        _pump(app, lambda: not app.busy and app.session is not None)
+        assert str(app.btn_program.cget("state")) == "disabled"
+        for cb in app.prog_check_buttons:
+            assert not cb.instate(["disabled"])
+
+        # Step 4: read-only readiness check fills VIN from the ECU.
+        app._do_preflight()
+        _pump(app, lambda: not app.busy)
+        assert app.prog_vin_var.get() == "W0L0TEST000000001", app.prog_vin_var.get()
+        assert "Проверка пройдена" in app.prog_preflight_var.get(), app.prog_preflight_var.get()
+        assert "Проверить готовность" in app.prog_ready_var.get() or "Не готово" in app.prog_ready_var.get()
+        # Not all manual checkboxes are ticked yet -> program button stays disabled.
+        assert str(app.btn_program.cget("state")) == "disabled", app.prog_ready_var.get()
+        assert "Подключено зарядное устройство" in app.prog_ready_var.get(), app.prog_ready_var.get()
+
+        # Step 3: tick all manual checklist items (the first four are the user's checklist).
+        for key in ("charger", "voltage", "laptop_power", "adapter_connected", "sps_closed", "ignition_on"):
+            app.prog_check_vars[key].set(True)
+        app._refresh_program_state()
+        app.root.update()
+        ready_text = app.prog_ready_var.get()
+        assert "Готово к прошивке" in ready_text, ready_text
+        assert str(app.btn_program.cget("state")) == "normal", ready_text
+        assert "T000000000" in ready_text  # simulator accepts sanitized shopcode with warning
+
+        # Unchecking one item disables the button again.
+        app.prog_check_vars["charger"].set(False)
+        app._refresh_program_state()
+        app.root.update()
+        assert str(app.btn_program.cget("state")) == "disabled"
+        app.prog_check_vars["charger"].set(True)
+        app._refresh_program_state()
+        app.root.update()
+        assert str(app.btn_program.cget("state")) == "normal"
+
+        # Step 5: confirm simulated write, run the full 1967-block sequence in the GUI.
+        askyesno.return_value = True
+        app._do_program()
+        _pump(
+            app,
+            lambda: not app.busy and "Прошивка MT35E завершена" in app.prog_result_text.get("1.0", "end"),
+            timeout=20.0,
+        )
+        steps = app.prog_steps_text.get("1.0", "end")
+        assert "Сессия 10 85 — выполнено" in steps, steps
+        assert "SecurityAccess 27 02: ключ 4B F8 принят — выполнено" in steps, steps
+        assert "Рутина 31 01 (стирание) — выполнено" in steps, steps
+        assert "Рутина 31 02 (проверка) — выполнено" in steps, steps
+        assert "Финальная остановка обмена 82 — выполнено" in steps, steps
+        result_text = app.prog_result_text.get("1.0", "end")
+        assert "491520 байт (1967 блоков)" in result_text, result_text
+        assert "КС 133E" in result_text, result_text
+        assert "Симулятор" in result_text, result_text
+        assert "100.0%" in app.prog_progress_var.get(), app.prog_progress_var.get()
+        assert not showerror.called, showerror.call_args
+        assert showinfo.called, "completion message expected"
+        # After success a repeat write requires a fresh preflight and risk checkbox.
+        assert str(app.btn_program.cget("state")) == "disabled"
+        assert "проверку готовности заново" in app.prog_preflight_var.get()
+        assert not app.prog_check_vars["risk"].get()
+
+        # Editing the image path after preflight invalidates readiness.
+        app.image_path_var.set(str(STOCK) + ".other")
+        app.root.update()
+        assert "Образ не проверен" in app.prog_image_summary_var.get()
+        assert "Не готово" in app.prog_ready_var.get()
+    finally:
+        _close_app(app, patches)
+
+
+_SCENARIOS = {
+    "real": scenario_real,
+    "sim": scenario_sim,
+    "live": scenario_live_initial,
+    "wizard": scenario_wizard,
+}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -20,9 +20,13 @@ from .firmware import (
 )
 from .gui_logic import (
     MT35E_STOCK_PATH,
+    PROGRAM_CHECKLIST_ITEMS,
     ImageReport,
     PreflightReport,
+    ProgramReadiness,
     build_preflight_report,
+    evaluate_program_readiness,
+    format_program_progress,
     inspect_image_file,
     terminal_guard,
 )
@@ -40,10 +44,15 @@ from .live import (
     write_live_csv,
 )
 from .mt35e import (
+    MT35E_DEFAULT_SHOPCODE,
     MT35E_FLASH_SIZE,
+    MT35E_PROG_BLOCKS,
+    MT35E_PROG_SIZE,
+    MT35EProgrammingResult,
     FlashError,
     decode_ident_value,
     identify_ecu,
+    mt35e_program_flash,
     mt35e_unlock,
     read_dtc_auto,
     read_flash,
@@ -55,7 +64,7 @@ from .transport import TransportError, discover_ports
 
 try:  # pragma: no cover - import guard
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
 except Exception as exc:  # pragma: no cover
     tk = None  # type: ignore[assignment]
     _TK_IMPORT_ERROR = exc
@@ -99,7 +108,7 @@ class MT35EApp:
         self._initial_tab = initial_tab
         self.root.title("MT35E Flasher — CHIPSOFT J2534 Pro / K-line")
         self.root.geometry("1080x820")
-        self.root.minsize(940, 700)
+        self.root.minsize(1000, 680)
         self.q: "queue.Queue[tuple]" = queue.Queue()
         self.session: EcuSession | None = None
         self.busy = False
@@ -149,6 +158,25 @@ class MT35EApp:
         self._unlock_reset_requested = True
         default_image = Path(MT35E_STOCK_PATH)
         self.image_path_var = tk.StringVar(value=str(default_image) if default_image.exists() else "")
+        # Programming wizard (step-by-step)
+        self.prog_vin_var = tk.StringVar()
+        self.prog_shopcode_var = tk.StringVar(value=MT35E_DEFAULT_SHOPCODE.decode("ascii"))
+        self.prog_date_var = tk.StringVar(value=time.strftime("%Y-%m-%d"))
+        self.prog_check_vars: dict[str, tk.BooleanVar] = {
+            key: tk.BooleanVar(value=False) for key, _label, _req in PROGRAM_CHECKLIST_ITEMS
+        }
+        self.prog_progress_pct = tk.DoubleVar(value=0.0)
+        self.prog_progress_var = tk.StringVar(value="Ожидание запуска")
+        self.prog_image_summary_var = tk.StringVar(
+            value="Образ не проверен — нажмите «Проверить»."
+        )
+        self.prog_preflight_var = tk.StringVar(value="Проверка готовности не выполнялась.")
+        self.prog_ready_var = tk.StringVar(value="Подключитесь к адаптеру/ЭБУ и выполните шаги 1–4.")
+        self._image_report: ImageReport | None = None
+        self._image_report_path = ""
+        self._preflight_report: PreflightReport | None = None
+        self._preflight_image_path = ""
+        self._preflight_pending_path = ""
         # Expert mode: show legacy KWP2000 tab on real adapter and skip terminal confirmations
         self.expert_var = tk.BooleanVar(value=False)
         self._experimental_tab_visible = False
@@ -169,6 +197,8 @@ class MT35EApp:
 
         self._build_style()
         self._build_ui()
+        for var in (self.image_path_var, self.prog_vin_var, self.prog_shopcode_var, self.prog_date_var):
+            var.trace_add("write", self._on_program_field_change)
         self._refresh_ports()
         self._update_mode_widgets()
         self._update_experimental_tab_visibility()
@@ -177,6 +207,9 @@ class MT35EApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._poll_queue)
+        self.root.bind_all("<MouseWheel>", self._on_wizard_wheel, add="+")
+        self.root.bind_all("<Button-4>", self._on_wizard_wheel, add="+")
+        self.root.bind_all("<Button-5>", self._on_wizard_wheel, add="+")
         self._append_log("MT35E Flasher готов. Подключите адаптер CHIPSOFT J2534 Pro и нажмите «Подключиться».")
         if self.log_path:
             self._append_log(f"Лог-файл: {self.log_path}")
@@ -425,7 +458,21 @@ class MT35EApp:
         )
 
     def _build_mt35e_tab(self) -> None:
-        f = self.tab_mt35e
+        outer = self.tab_mt35e
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+        sub = ttk.Notebook(outer)
+        sub.grid(row=0, column=0, sticky="nsew")
+        self.mt35e_sub_nb = sub
+        self.tab_mt35e_checks = ttk.Frame(sub, padding=10)
+        self.tab_program_wizard = ttk.Frame(sub)
+        sub.add(self.tab_mt35e_checks, text="  Проверки (unlock / образ / pre-flight)  ")
+        sub.add(self.tab_program_wizard, text="  Мастер прошивки (step-by-step)  ")
+        self._build_mt35e_checks_tab()
+        self._build_program_wizard_tab()
+
+    def _build_mt35e_checks_tab(self) -> None:
+        f = self.tab_mt35e_checks
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
         f.rowconfigure(1, weight=1)
@@ -493,8 +540,8 @@ class MT35EApp:
 
         ttk.Label(
             f,
-            text="ℹ Мастер прошивки (стирание + запись 491 520 байт) появится на следующем этапе; "
-            "пока запись доступна только через CLI: python -m mt35e_flasher program …",
+            text="ℹ Пошаговая запись — на вкладке «Мастер прошивки (step-by-step)»: "
+            "образ → VIN/shopcode/дата → чек-лист готовности → проверка → PROGRAM → запись и отчёт.",
             style="Subtitle.TLabel",
             wraplength=960,
             justify="left",
@@ -508,6 +555,184 @@ class MT35EApp:
         self._set_text(
             self.preflight_text,
             "Нажмите «Проверить готовность» — только чтение: образ, питание, идентификация ЭБУ.",
+        )
+
+    def _build_program_wizard_tab(self) -> None:
+        outer = self.tab_program_wizard
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or self.root.cget("background")
+        except Exception:  # noqa: BLE001
+            bg = self.root.cget("background")
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0, background=bg)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        self._wizard_canvas = canvas
+        f = ttk.Frame(canvas, padding=8)
+        win = canvas.create_window((0, 0), window=f, anchor="nw")
+        f.columnconfigure(0, weight=1)
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(3, weight=1)
+
+        def _on_content_configure(_event: object) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _on_canvas_configure(event: object) -> None:
+            canvas.itemconfigure(win, width=getattr(event, "width", 0))
+
+        f.bind("<Configure>", _on_content_configure)
+        canvas.bind("<Configure>", _on_canvas_configure)
+
+        # --- step 1: image (left) -----------------------------------------
+        s1 = ttk.LabelFrame(f, text=" Шаг 1. Образ прошивки (локально) ", padding=(8, 5))
+        s1.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        s1.columnconfigure(0, weight=1)
+        row1 = ttk.Frame(s1)
+        row1.grid(row=0, column=0, sticky="ew")
+        row1.columnconfigure(0, weight=1)
+        self.prog_image_entry = ttk.Entry(row1, textvariable=self.image_path_var, width=16)
+        self.prog_image_entry.grid(row=0, column=0, sticky="ew")
+        self.btn_prog_browse = ttk.Button(row1, text="…", width=3, command=self._browse_image_path)
+        self.btn_prog_browse.grid(row=0, column=1, padx=(4, 0))
+        self.btn_prog_image_check = ttk.Button(
+            row1, text="Проверить", command=self._do_image_check
+        )
+        self.btn_prog_image_check.grid(row=0, column=2, padx=(4, 0))
+        ttk.Label(
+            s1,
+            textvariable=self.prog_image_summary_var,
+            style="Subtitle.TLabel",
+            wraplength=420,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+
+        # --- step 2: VIN / shopcode / date (right) -------------------------
+        s2 = ttk.LabelFrame(f, text=" Шаг 2. Данные для записи (3B 90 / 3B 98 / 3B 99) ", padding=(8, 5))
+        s2.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        s2.columnconfigure(1, weight=1)
+        s2.columnconfigure(3, weight=1)
+        ttk.Label(s2, text="VIN (17):").grid(row=0, column=0, sticky="w", pady=1)
+        self.prog_vin_entry = ttk.Entry(s2, textvariable=self.prog_vin_var, width=20)
+        self.prog_vin_entry.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(5, 0), pady=1)
+        ttk.Label(s2, text="Shopcode (10):").grid(row=1, column=0, sticky="w", pady=1)
+        self.prog_shopcode_entry = ttk.Entry(s2, textvariable=self.prog_shopcode_var, width=13)
+        self.prog_shopcode_entry.grid(row=1, column=1, sticky="w", padx=(5, 8), pady=1)
+        ttk.Label(s2, text="Дата:").grid(row=1, column=2, sticky="e", pady=1)
+        self.prog_date_entry = ttk.Entry(s2, textvariable=self.prog_date_var, width=12)
+        self.prog_date_entry.grid(row=1, column=3, sticky="w", padx=(5, 0), pady=1)
+        ttk.Label(
+            s2,
+            text="Дата — YYYY-MM-DD. VIN — из ЭБУ; shopcode — исходный (не T000000000).",
+            style="Subtitle.TLabel",
+            wraplength=420,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(3, 0))
+
+        # --- step 3: manual readiness checklist ---------------------------
+        s3 = ttk.LabelFrame(f, text=" Шаг 3. Чек-лист готовности (отметьте все пункты) ", padding=(8, 5))
+        s3.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        s3.columnconfigure(0, weight=1)
+        s3.columnconfigure(1, weight=1)
+        self.prog_check_buttons: list[ttk.Checkbutton] = []
+        for idx, (key, label, _required_in_sim) in enumerate(PROGRAM_CHECKLIST_ITEMS):
+            cb = ttk.Checkbutton(
+                s3,
+                text=label,
+                variable=self.prog_check_vars[key],
+                command=self._refresh_program_state,
+            )
+            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 10))
+            self.prog_check_buttons.append(cb)
+
+        # --- step 4: preflight & start ------------------------------------
+        s4 = ttk.LabelFrame(f, text=" Шаг 4. Проверка и запуск прошивки ", padding=(8, 5))
+        s4.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        s4.columnconfigure(2, weight=1)
+        self.btn_prog_preflight = ttk.Button(
+            s4, text="Проверить готовность", command=self._do_preflight
+        )
+        self.btn_prog_preflight.grid(row=0, column=0, sticky="w")
+        self.btn_program = ttk.Button(
+            s4, text="Прошить MT35E…", style="Action.TButton", command=self._do_program
+        )
+        self.btn_program.grid(row=0, column=1, sticky="w", padx=(8, 12))
+        status_box = ttk.Frame(s4)
+        status_box.grid(row=0, column=2, sticky="ew")
+        status_box.columnconfigure(0, weight=1)
+        ttk.Label(
+            status_box,
+            textvariable=self.prog_preflight_var,
+            style="Subtitle.TLabel",
+            wraplength=470,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            status_box,
+            textvariable=self.prog_ready_var,
+            wraplength=470,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(1, 0))
+
+        # --- step 5: execution, steps and result --------------------------
+        s5 = ttk.LabelFrame(
+            f, text=" Шаг 5. Ход прошивки и результат (не выключайте зажигание/питание/USB) ", padding=(8, 5)
+        )
+        s5.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(4, 0))
+        s5.columnconfigure(0, weight=1)
+        s5.rowconfigure(2, weight=1)
+        self.prog_progress = ttk.Progressbar(s5, variable=self.prog_progress_pct, maximum=100.0)
+        self.prog_progress.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            s5,
+            textvariable=self.prog_progress_var,
+            style="Subtitle.TLabel",
+            wraplength=850,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 3))
+        out = ttk.Frame(s5)
+        out.grid(row=2, column=0, sticky="nsew")
+        out.columnconfigure(0, weight=1)
+        out.columnconfigure(1, weight=1)
+        out.rowconfigure(1, weight=1)
+        ttk.Label(
+            out,
+            text="Шаги: 10 85 → 27 01/02 → 31 FD → 83 → 31 01 → 34 → 36 ×1967 → 37 → 31 02 → "
+            "11 01 → 3B 90/98/99 → 82 → 31 08 → 82",
+            style="Subtitle.TLabel",
+            wraplength=420,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        steps_box = ttk.Frame(out)
+        steps_box.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
+        steps_box.columnconfigure(0, weight=1)
+        steps_box.rowconfigure(0, weight=1)
+        self.prog_steps_text = tk.Text(
+            steps_box, wrap="word", width=1, height=7, font=MONO_FONT, relief="solid", borderwidth=1
+        )
+        self.prog_steps_text.grid(row=0, column=0, sticky="nsew")
+        ssb = ttk.Scrollbar(steps_box, orient="vertical", command=self.prog_steps_text.yview)
+        ssb.grid(row=0, column=1, sticky="ns")
+        self.prog_steps_text.configure(yscrollcommand=ssb.set, state="disabled")
+        result_box = ttk.Frame(out)
+        result_box.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
+        result_box.columnconfigure(0, weight=1)
+        result_box.rowconfigure(1, weight=1)
+        ttk.Label(result_box, text="Результат:").grid(row=0, column=0, sticky="w", pady=(0, 2))
+        self.prog_result_text = tk.Text(
+            result_box, wrap="word", width=1, height=7, font=MONO_FONT, relief="solid", borderwidth=1
+        )
+        self.prog_result_text.grid(row=1, column=0, sticky="nsew")
+        self.prog_result_text.configure(state="disabled")
+        self._set_text(
+            self.prog_steps_text,
+            "Шаги прошивки появятся здесь после нажатия «Прошить MT35E…».",
+        )
+        self._set_text(
+            self.prog_result_text,
+            "Прошивка ещё не запускалась. Пройдите шаги 1–4, затем введите PROGRAM для запуска.",
         )
 
     def _build_flash_tab(self) -> None:
@@ -674,6 +899,7 @@ class MT35EApp:
             self.btn_live_start,
             self.btn_unlock,
             self.btn_preflight,
+            self.btn_prog_preflight,
             self.btn_read,
             self.btn_verify,
             self.btn_write,
@@ -707,6 +933,20 @@ class MT35EApp:
         self.btn_live_browse.configure(state=live_idle)
         if connected and idle and self.mode_var.get() == "real" and not self.write_risk_var.get():
             self.btn_write.configure(state="disabled")
+        entry_state = "normal" if idle else "disabled"
+        for w in (
+            self.prog_image_entry,
+            self.prog_vin_entry,
+            self.prog_shopcode_entry,
+            self.prog_date_entry,
+        ):
+            w.configure(state=entry_state)
+        check_state = "normal" if (connected and idle) else "disabled"
+        for cb in self.prog_check_buttons:
+            cb.configure(state=check_state)
+        self.btn_prog_browse.configure(state="normal" if idle else "disabled")
+        self.btn_prog_image_check.configure(state="normal" if idle else "disabled")
+        self._refresh_program_state()
 
     def _select_initial_tab(self) -> None:
         """Select the tab requested by ``gui --tab`` (if it exists)."""
@@ -824,6 +1064,9 @@ class MT35EApp:
     def _on_mode_change(self) -> None:
         self._update_mode_widgets()
         self._update_experimental_tab_visibility()
+        self._preflight_report = None
+        self._preflight_image_path = ""
+        self.prog_preflight_var.set("Режим изменён — выполните «Проверить готовность» заново.")
         self._update_actions()
 
     def _update_mode_widgets(self) -> None:
@@ -891,10 +1134,12 @@ class MT35EApp:
             report = inspect_image_file(path)
         except Exception as exc:  # noqa: BLE001
             self._set_text(self.image_text, f"ОШИБКА: {exc}")
+            self._set_image_report(path, None, str(exc))
             self._append_log(f"Проверка образа: ошибка — {exc}")
             messagebox.showerror("Ошибка проверки образа", str(exc))
             return
         self._set_text(self.image_text, "\n".join(report.lines()))
+        self._set_image_report(path, report)
         verdict = "совпадает со стоковым SPS" if report.is_stock else "отличается от стокового SPS"
         if not report.is_prog_size:
             verdict += f"; размер {report.size} не равен 491 520 байтам"
@@ -911,6 +1156,135 @@ class MT35EApp:
             f"Локальная проверка образа: {path} — {report.size} байт, "
             f"SHA-256 {report.sha256[:16]}…, sum16 {report.sum16:04X}, {verdict}."
         )
+
+    # ------------------------------------------------------------------
+    # Programming wizard (step-by-step)
+    # ------------------------------------------------------------------
+    def _on_wizard_wheel(self, event: object) -> None:
+        """Scroll the programming wizard with the mouse wheel when hovered."""
+        canvas = getattr(self, "_wizard_canvas", None)
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_ismapped():
+                return
+            x, y = self.root.winfo_pointerxy()
+            target = self.root.winfo_containing(x, y)
+            inside = False
+            widget = target
+            while widget is not None:
+                if widget is canvas:
+                    inside = True
+                    break
+                widget = getattr(widget, "master", None)
+            if not inside:
+                return
+        except Exception:  # noqa: BLE001
+            return
+        num = getattr(event, "num", None)
+        if num == 4:
+            units = -3
+        elif num == 5:
+            units = 3
+        else:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return
+            units = (-1 if delta > 0 else 1) * (1 if sys.platform == "darwin" else 3)
+        canvas.yview_scroll(units, "units")
+
+    def _scroll_wizard_to_bottom(self) -> None:
+        canvas = getattr(self, "_wizard_canvas", None)
+        if canvas is not None:
+            try:
+                canvas.yview_moveto(1.0)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_program_field_change(self, *_args: object) -> None:
+        path = self.image_path_var.get().strip()
+        if self._image_report_path != path:
+            self.prog_image_summary_var.set("Образ не проверен — нажмите «Проверить».")
+        if self._preflight_image_path and self._preflight_image_path != path:
+            self._preflight_report = None
+            self._preflight_image_path = ""
+            self.prog_preflight_var.set("Образ изменён — выполните «Проверить готовность» заново.")
+        self._refresh_program_state()
+
+    def _set_image_report(self, path: str, report: ImageReport | None, error: str | None = None) -> None:
+        self._image_report = report
+        if report is None:
+            self._image_report_path = ""
+            self.prog_image_summary_var.set(f"✗ {error or 'образ не проверен'}")
+        else:
+            self._image_report_path = path
+            if report.compressed:
+                ks = "gzip .bin1 — нужен .bin"
+            elif report.internal_checksum_valid:
+                ks = "КС OK"
+            elif report.internal_checksum_valid is False:
+                ks = "КС/маркер ✗"
+            else:
+                ks = "КС ?"
+            kind = "стоковый SPS" if report.is_stock else "модиф."
+            size_txt = f"{report.size} Б" if report.is_prog_size else f"{report.size} Б (не 491520)"
+            sha_txt = f" · SHA {report.sha256[:10]}…" if report.is_prog_size else ""
+            self.prog_image_summary_var.set(
+                f"✓ {size_txt} · sum16 {report.sum16:04X} · {ks} · {kind}{sha_txt}"
+            )
+        self._refresh_program_state()
+
+    def _program_readiness(self) -> ProgramReadiness:
+        path = self.image_path_var.get().strip()
+        image = (
+            self._image_report
+            if (self._image_report_path and self._image_report_path == path)
+            else None
+        )
+        image_error = None
+        if image is None:
+            image_error = "нажмите «Проверить локально»" if path else "файл образа не выбран"
+        flags = {key: bool(var.get()) for key, var in self.prog_check_vars.items()}
+        rep = self._preflight_report
+        return evaluate_program_readiness(
+            connected=self.session is not None,
+            image_path=path,
+            image=image,
+            image_error=image_error,
+            preflight_ok=bool(rep is not None and rep.ok),
+            preflight_image_path=self._preflight_image_path or None,
+            flags=flags,
+            vin=self.prog_vin_var.get(),
+            shopcode=self.prog_shopcode_var.get(),
+            prog_date=self.prog_date_var.get(),
+            real=self.mode_var.get() == "real",
+        )
+
+    def _refresh_program_state(self) -> None:
+        if not hasattr(self, "btn_program"):
+            return
+        rd = self._program_readiness()
+        if self.session is None:
+            text = "Подключитесь к адаптеру/ЭБУ, выполните проверку готовности и отметьте чек-лист."
+        elif rd.ok:
+            mode_note = (
+                "Перед запуском потребуется ввести PROGRAM."
+                if self.mode_var.get() == "real"
+                else "Режим симулятора: реальный ЭБУ не затрагивается."
+            )
+            text = "✓ Готово к прошивке — нажмите «Прошить MT35E…».\n" + mode_note
+            if rd.warnings:
+                text += "\n" + "\n".join("Внимание: " + w for w in rd.warnings)
+        else:
+            shown = rd.blockers[:2]
+            text = "Не готово:\n" + "\n".join("• " + b for b in shown)
+            if len(rd.blockers) > len(shown):
+                text += f"\n• …и ещё {len(rd.blockers) - len(shown)}"
+            if rd.warnings:
+                text += "\n" + "\n".join("Внимание: " + w for w in rd.warnings)
+        self.prog_ready_var.set(text)
+        can = bool(self.session is not None and not self.busy and rd.ok)
+        self.btn_program.configure(state="normal" if can else "disabled")
 
     def _do_unlock(self) -> None:
         session = self._require_session()
@@ -960,9 +1334,15 @@ class MT35EApp:
             except Exception as exc:  # noqa: BLE001
                 image_error = str(exc)
 
+        self._preflight_pending_path = image_path
+        self._preflight_report = None
+        self._preflight_image_path = ""
+        self._set_image_report(image_path, image, image_error)
+        self.prog_preflight_var.set("Выполняется проверка готовности (только чтение)…")
         self._set_text(self.preflight_text, "Выполняется pre-flight (только чтение): образ, питание, ЭБУ …")
         self.ecu_progress.start(12)
         self.progress_text_var.set("Pre-flight: проверка готовности…")
+        self._refresh_program_state()
 
         def work() -> PreflightReport:
             mv, vwarn = check_battery(session.device)
@@ -997,6 +1377,130 @@ class MT35EApp:
 
         self._spawn("preflight", work)
 
+    def _do_program(self) -> None:
+        session = self._require_session()
+        if session is None or self.busy:
+            return
+        rd = self._program_readiness()
+        if not rd.ok:
+            messagebox.showwarning(
+                "Прошивка не готова",
+                "Выполните шаги мастера:\n\n" + "\n".join("• " + b for b in rd.blockers),
+            )
+            return
+        path = self.image_path_var.get().strip()
+        try:
+            img = load_firmware(path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка файла", str(exc))
+            return
+        if img.size != MT35E_PROG_SIZE:
+            messagebox.showerror(
+                "Неверный размер образа",
+                f"Нужен образ ровно {MT35E_PROG_SIZE} байт (480 КиБ), получено {img.size}.",
+            )
+            return
+        vin = self.prog_vin_var.get().strip()
+        shopcode = self.prog_shopcode_var.get().strip()
+        prog_date = self.prog_date_var.get().strip() or None
+        real = self.mode_var.get() == "real"
+        sum16_txt = f"{self._image_report.sum16:04X}" if self._image_report else "—"
+        plan_lines = [
+            "Мастер прошивки MT35E (последовательность SPS):",
+            f"Файл    : {path}",
+            f"Размер  : {img.size} байт; блоков: {MT35E_PROG_BLOCKS}",
+            f"SHA-256 : {img.sha256}",
+            f"sum16   : {sum16_txt}",
+            f"VIN     : {vin}",
+            f"Shopcode: {shopcode}",
+            f"Дата    : {prog_date or 'сегодня'}",
+        ]
+        if real:
+            plan_lines += [
+                "",
+                "!!! РЕАЛЬНЫЙ ЭБУ: стирание FLASH и запись 491 520 байт. Ориентировочно 9–12 минут.",
+                "Не выключайте зажигание, питание и USB до завершения записи.",
+            ]
+            answer = simpledialog.askstring(
+                "Подтверждение прошивки MT35E",
+                "\n".join(plan_lines) + "\n\nВведите PROGRAM (заглавными), чтобы начать запись:",
+                parent=self.root,
+            )
+            if answer != "PROGRAM":
+                self._append_log("Прошивка MT35E отменена: подтверждение PROGRAM не введено.")
+                return
+        else:
+            plan_lines += ["", "РЕЖИМ СИМУЛЯТОРА: реальный ЭБУ не затрагивается."]
+            if not messagebox.askyesno(
+                "Прошивка MT35E (симулятор)",
+                "\n".join(plan_lines) + "\n\nЗапустить запись в симуляторе?",
+                icon="warning",
+            ):
+                self._append_log("Прошивка MT35E (симулятор) отменена.")
+                return
+        self._start_program_worker(session, img, vin, shopcode, prog_date, real)
+
+    def _start_program_worker(
+        self,
+        session: EcuSession,
+        img: FirmwareImage,
+        vin: str,
+        shopcode: str,
+        prog_date: str | None,
+        real: bool,
+    ) -> None:
+        self._set_text(self.prog_steps_text, "Запуск мастера прошивки…")
+        self._set_text(
+            self.prog_result_text,
+            "Прошивка выполняется… Не выключайте питание, зажигание и USB.",
+        )
+        self.prog_progress_pct.set(0.0)
+        self.prog_progress_var.set("0.0% · подготовка…")
+        self._append_log(
+            f"Мастер прошивки: старт ({'РЕАЛЬНЫЙ ЭБУ' if real else 'симулятор'}), "
+            f"файл {img.name}, SHA-256 {img.sha256[:16]}…, VIN {vin}, shopcode {shopcode}, "
+            f"дата {prog_date or 'сегодня'}."
+        )
+
+        def work() -> MT35EProgrammingResult:
+            if real:
+                mv, warn = check_battery(session.device)
+                if mv and mv < 10_500:
+                    raise FlashError(f"напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена")
+                if warn:
+                    self.q.put(("prog_step", f"Внимание: {warn}"))
+                ident = identify_ecu(session.client, ids=(0x80, 0x81, 0x82, 0x90))
+                if not ident.looks_like_mt35e:
+                    raise FlashError("ЭБУ не опознан как MT35E/Delphi — запись отменена")
+                self.q.put(("prog_step", "Повторная проверка ЭБУ и питания перед записью — выполнено"))
+            started = time.monotonic()
+            state = {"last": 0.0}
+
+            def step_cb(message: str) -> None:
+                self.q.put(("prog_step", message))
+
+            def prog_cb(done: int, total: int) -> None:
+                now = time.monotonic()
+                if done >= total or now - state["last"] >= 0.1:
+                    state["last"] = now
+                    self.q.put(("prog_progress", done, total, now - started))
+
+            return mt35e_program_flash(
+                session.client,
+                img.data,
+                vin=vin,
+                shopcode=shopcode,
+                prog_date=prog_date,
+                progress=prog_cb,
+                step=step_cb,
+                step_timeout_ms=5000,
+                block_timeout_ms=5000,
+                reset_delay_s=0.0 if session.simulated else 0.8,
+            )
+
+        self._spawn("program", work)
+        self.root.after_idle(self._scroll_wizard_to_bottom)
+
     # ------------------------------------------------------------------
     # Queue polling and worker plumbing
     # ------------------------------------------------------------------
@@ -1016,6 +1520,16 @@ class MT35EApp:
         elif kind == "unlock_step":
             self._append_text(self.unlock_text, f"[OK] {ev[1]}")
             self._append_log(f"[OK] {ev[1]}")
+        elif kind == "prog_step":
+            self._append_text(self.prog_steps_text, f"[OK] {ev[1]}")
+            self._append_log(f"[OK] {ev[1]}")
+        elif kind == "prog_progress":
+            done, total, elapsed = int(ev[1]), int(ev[2]), float(ev[3])
+            pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)
+            self.prog_progress_pct.set(pct)
+            self.prog_progress_var.set(format_program_progress(done, total, elapsed))
+            self.progress_var.set(pct)
+            self.progress_text_var.set(f"Прошивка MT35E: {pct:5.1f}%")
         elif kind == "progress":
             _kind, done, total, label = ev
             pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)
@@ -1148,6 +1662,9 @@ class MT35EApp:
         self._live_prev_raw = None
         for ch in LIVE_CHANNELS:
             self.live_tree.set(ch.key, "value", "—")
+        self._preflight_report = None
+        self._preflight_image_path = ""
+        self.prog_preflight_var.set("Адаптер отключён — выполните проверку готовности после подключения.")
         self._append_log("Отключено.")
         self._update_actions()
 
@@ -1752,6 +2269,9 @@ class MT35EApp:
             )
             self.progress_text_var.set("Подключено")
             self.live_status_var.set("Подключено; нажмите «Запустить Live данные» (21 01, только чтение).")
+            self._preflight_report = None
+            self._preflight_image_path = ""
+            self.prog_preflight_var.set("Подключено — выполните «Проверить готовность» (только чтение).")
             self.busy = False
             self.busy_name = ""
             self._update_actions()
@@ -1785,7 +2305,25 @@ class MT35EApp:
             self.busy_name = ""
             rep = result if isinstance(result, PreflightReport) else None
             if rep is not None:
+                self._preflight_report = rep
+                self._preflight_image_path = self._preflight_pending_path or self.image_path_var.get().strip()
                 self._set_text(self.preflight_text, "\n".join(rep.lines))
+                if rep.vin and not self.prog_vin_var.get().strip():
+                    self.prog_vin_var.set(rep.vin)
+                if rep.ok:
+                    details: list[str] = []
+                    if rep.voltage_mv:
+                        details.append(f"{rep.voltage_mv / 1000:.2f} В")
+                    if rep.vin:
+                        details.append(f"VIN {rep.vin}")
+                    if rep.ecu_is_mt35e:
+                        details.append("ЭБУ MT35E")
+                    tail = (": " + " · ".join(details)) if details else ""
+                    self.prog_preflight_var.set("✓ Проверка пройдена" + tail)
+                else:
+                    self.prog_preflight_var.set(
+                        "✗ Проверка не пройдена — подробности на вкладке «Проверки»."
+                    )
                 self.progress_text_var.set(
                     "Pre-flight пройден (образ/питание/ЭБУ)" if rep.ok else "Pre-flight: есть замечания — см. вкладку"
                 )
@@ -1803,6 +2341,44 @@ class MT35EApp:
             title = "Чтение завершено" if name == "read" else "Сверка завершена"
             ok = True if name == "read" else str(result).startswith("СВЕРКА ПРОЙДЕНА")
             (messagebox.showinfo if ok else messagebox.showwarning)(title, str(result))
+        elif name == "program":
+            self.busy = False
+            self.busy_name = ""
+            res = result if isinstance(result, MT35EProgrammingResult) else None
+            self.prog_progress_pct.set(100.0)
+            if res is None:
+                self._set_text(self.prog_result_text, str(result))
+                self._update_actions()
+                return
+            self.prog_progress_var.set(f"100.0% · завершено за {res.elapsed_s:.1f} с")
+            summary = (
+                f"[OK] Прошивка MT35E завершена: {res.bytes_written} байт ({res.blocks} блоков), "
+                f"КС {res.checksum:04X} (ЭБУ подтвердил {res.ecu_checksum:04X}), "
+                f"время {res.elapsed_s:.1f} с, VIN {res.vin}, shopcode {res.shopcode}, дата {res.prog_date}"
+            )
+            if self.mode_var.get() == "real":
+                post = (
+                    "Дальше: выключите зажигание на 30–60 с, включите, прочитайте DTC "
+                    "(не должно быть P0400/P1405/P0136/P0141/P0420) и снимите Live-лог "
+                    "(ECT, raw[19], байт 58)."
+                )
+            else:
+                post = "Симулятор: реальный ЭБУ не изменялся."
+            self._set_text(self.prog_result_text, summary + "\n\n" + post)
+            self._append_text(self.prog_steps_text, summary)
+            self._append_log(summary)
+            self.progress_var.set(100.0)
+            self.progress_text_var.set("Прошивка MT35E завершена")
+            self._preflight_report = None
+            self._preflight_image_path = ""
+            self.prog_preflight_var.set(
+                "Прошивка выполнена — для повторной записи выполните проверку готовности заново."
+            )
+            self.prog_check_vars["risk"].set(False)
+            self._update_actions()
+            self._scroll_wizard_to_bottom()
+            messagebox.showinfo("Прошивка MT35E завершена", summary + "\n\n" + post)
+            return
         elif name == "write":
             self.busy = False
             self.busy_name = ""
@@ -1853,6 +2429,24 @@ class MT35EApp:
             self.busy_name = ""
             self._update_actions()
             return
+        if name == "program":
+            self.busy = False
+            self.busy_name = ""
+            self.prog_progress_var.set("Ошибка — запись не завершена")
+            self._set_text(self.prog_result_text, f"[ОШИБКА] {message}")
+            self._append_text(self.prog_steps_text, f"[ОШИБКА] {message}")
+            self._append_log(f"ОШИБКА (program): {message}")
+            self._preflight_report = None
+            self._preflight_image_path = ""
+            self.prog_preflight_var.set(
+                "Ошибка прошивки — проверьте ЭБУ/питание и выполните проверку готовности заново."
+            )
+            self.prog_check_vars["risk"].set(False)
+            self.progress_text_var.set("Ошибка прошивки MT35E — подробности в журнале")
+            self._update_actions()
+            self._scroll_wizard_to_bottom()
+            messagebox.showerror("Ошибка прошивки MT35E", message)
+            return
         if name == "live":
             self.busy = False
             self.busy_name = ""
@@ -1869,6 +2463,10 @@ class MT35EApp:
                 pass
             self.busy = False
             self.busy_name = ""
+            if name == "preflight":
+                self._preflight_report = None
+                self._preflight_image_path = ""
+                self.prog_preflight_var.set("✗ Ошибка проверки готовности — подробности в журнале.")
             self._update_actions()
             self._append_log(f"ОШИБКА ({name}): {message}")
             self.progress_text_var.set("Ошибка — подробности в журнале")
@@ -1942,6 +2540,12 @@ class MT35EApp:
     # Window close
     # ------------------------------------------------------------------
     def _on_close(self) -> None:
+        if self.busy and self.busy_name == "program":
+            messagebox.showwarning(
+                "Идёт прошивка MT35E",
+                "Дождитесь завершения записи. Закрывать программу во время прошивки нельзя.",
+            )
+            return
         if self.busy:
             if not messagebox.askyesno("Идёт операция", "Операция ещё выполняется. Всё равно закрыть программу?"):
                 return

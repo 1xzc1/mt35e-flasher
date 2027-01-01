@@ -11,13 +11,16 @@ import hashlib
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping
 
 from .firmware import FirmwareError, format_size, load_firmware
 from .mt35e import (
     MT35E_CAL_CHECKSUM_MARKER,
+    MT35E_DEFAULT_SHOPCODE,
     MT35E_PROG_BASE,
     MT35E_PROG_BLOCKS,
     MT35E_PROG_SIZE,
+    mt35e_bcd_date,
     mt35e_calibration_checksum,
     mt35e_calibration_marker,
     mt35e_image_checksum,
@@ -198,6 +201,9 @@ class PreflightReport:
 
     ok: bool
     lines: tuple[str, ...]
+    vin: str | None = None
+    voltage_mv: int | None = None
+    ecu_is_mt35e: bool = False
 
 
 def build_preflight_report(
@@ -286,15 +292,23 @@ def build_preflight_report(
         lines.append(f"✗ ЭБУ: не опознан как MT35E/Delphi{extra}")
 
     lines.append("☐ SPS/Tech2Win закрыты — проверьте вручную")
-    lines.append("☐ Зажигание ON, питание стабильно 13.8–14.2 В — проверьте вручную")
+    lines.append(
+        "☐ Зажигание ON, двигатель не запущен; питание 13.8–14.2 В (зарядное устройство) — проверьте вручную"
+    )
     if ok:
         lines.append(
-            "Итог: безопасные проверки пройдены. Мастер прошивки — следующий этап; "
-            "запись пока доступна только через CLI program."
+            "Итог: безопасные проверки пройдены. Откройте вкладку «Мастер прошивки (step-by-step)», "
+            "отметьте чек-лист и введите PROGRAM."
         )
     else:
         lines.append("Итог: не всё готово — исправьте пункты с ✗.")
-    return PreflightReport(ok=ok, lines=tuple(lines))
+    return PreflightReport(
+        ok=ok,
+        lines=tuple(lines),
+        vin=vin,
+        voltage_mv=voltage_mv,
+        ecu_is_mt35e=bool(ecu_is_mt35e),
+    )
 
 
 @dataclass(frozen=True)
@@ -371,3 +385,144 @@ def terminal_guard(req: bytes) -> TerminalGuard | None:
             "нарушить связь. Продолжить?",
         )
     return None
+
+# ---------------------------------------------------------------------------
+# Programming wizard (GUI-independent checks)
+# ---------------------------------------------------------------------------
+
+MT35E_DEFAULT_SHOPCODE_TEXT = MT35E_DEFAULT_SHOPCODE.decode("ascii")
+
+# (key, label, required_in_simulator).  "risk" is mandatory for a real ECU and
+# optional in the simulator; all other items are required in both modes.
+PROGRAM_CHECKLIST_ITEMS: tuple[tuple[str, str, bool], ...] = (
+    ("charger", "Подключено зарядное устройство", True),
+    ("voltage", "Напряжение в норме (13.8–14.2 В)", True),
+    ("laptop_power", "Питание ноутбука от сети", True),
+    ("adapter_connected", "Адаптер подключён к автомобилю и ПК", True),
+    ("sps_closed", "SPS/Tech2Win закрыты", True),
+    ("ignition_on", "Зажигание ON, двигатель не запущен", True),
+    ("risk", "Понимаю: стирание FLASH и перепрошивка ЭБУ", False),
+)
+
+
+def validate_program_fields(
+    vin: str, shopcode: str, prog_date: str, *, real: bool
+) -> tuple[list[str], list[str]]:
+    """Validate the 3B 90/98/99 fields before programming; return (errors, warnings)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    vin_s = vin.strip()
+    try:
+        vin_b = vin_s.encode("ascii")
+    except UnicodeEncodeError:
+        errors.append("VIN: допустимы только ASCII-символы")
+        vin_b = b""
+    if len(vin_b) != 17:
+        errors.append(f"VIN: нужно 17 ASCII-символов (сейчас {len(vin_b)})")
+
+    shop_s = shopcode.strip()
+    try:
+        shop_b = shop_s.encode("ascii")
+    except UnicodeEncodeError:
+        errors.append("Shopcode: допустимы только ASCII-символы")
+        shop_b = b""
+    if len(shop_b) != 10:
+        errors.append(f"Shopcode: нужно 10 ASCII-символов (сейчас {len(shop_b)})")
+    if shop_s == MT35E_DEFAULT_SHOPCODE_TEXT:
+        if real:
+            errors.append(
+                "Shopcode: для реального ЭБУ укажите исходный код автомобиля "
+                f"(обезличенный {MT35E_DEFAULT_SHOPCODE_TEXT} не допускается)"
+            )
+        else:
+            warnings.append(f"Shopcode обезличенный {MT35E_DEFAULT_SHOPCODE_TEXT} (в симуляторе допустимо)")
+
+    date_s = prog_date.strip()
+    if date_s:
+        try:
+            mt35e_bcd_date(date_s)
+        except ValueError as exc:
+            errors.append(f"Дата программирования: {exc} (нужно YYYY-MM-DD, 2000–2099)")
+    return errors, warnings
+
+
+@dataclass(frozen=True)
+class ProgramReadiness:
+    """Result of the step-by-step program wizard readiness check."""
+
+    ok: bool
+    blockers: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+def evaluate_program_readiness(
+    *,
+    connected: bool,
+    image_path: str,
+    image: ImageReport | None,
+    image_error: str | None,
+    preflight_ok: bool,
+    preflight_image_path: str | None,
+    flags: Mapping[str, bool],
+    vin: str,
+    shopcode: str,
+    prog_date: str,
+    real: bool,
+) -> ProgramReadiness:
+    """Check every wizard step and return blockers/warnings (no Tk required)."""
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    if not connected:
+        blockers.append("Шаг 0: подключитесь к адаптеру/ЭБУ")
+
+    path = image_path.strip()
+    if image is None:
+        blockers.append("Шаг 1: проверьте образ — " + (image_error or "файл не выбран"))
+    else:
+        if path and Path(image.path).expanduser().resolve(strict=False) != Path(path).expanduser().resolve(strict=False):
+            blockers.append("Шаг 1: образ изменён — нажмите «Проверить локально»")
+        if image.compressed:
+            blockers.append("Шаг 1: образ сжат gzip (.bin1) — для прошивки нужен распакованный .bin")
+        if not image.is_prog_size:
+            blockers.append(
+                f"Шаг 1: размер образа {image.size} байт, нужен ровно {MT35E_PROG_SIZE} байт"
+            )
+        elif image.internal_checksum_valid is False:
+            blockers.append("Шаг 1: внутренняя КС/маркер образа неверны — исправьте checksum --fix")
+        elif image.internal_checksum_valid is None:
+            blockers.append("Шаг 1: внутренняя КС образа не проверена")
+        if image.is_prog_size and image.internal_checksum_valid and not image.is_stock:
+            warnings.append("выбран модифицированный образ (отличается от стокового SPS)")
+
+    if not preflight_ok:
+        blockers.append("Шаг 4: выполните «Проверить готовность» (только чтение)")
+    elif preflight_image_path != path:
+        blockers.append("Шаг 4: образ изменён после проверки — повторите «Проверить готовность»")
+
+    for key, label, required_in_sim in PROGRAM_CHECKLIST_ITEMS:
+        if real or required_in_sim:
+            if not flags.get(key, False):
+                blockers.append(f"Шаг 3: отметьте «{label}»")
+
+    field_errors, field_warnings = validate_program_fields(vin, shopcode, prog_date, real=real)
+    blockers.extend(field_errors)
+    warnings.extend(field_warnings)
+
+    return ProgramReadiness(ok=not blockers, blockers=tuple(blockers), warnings=tuple(warnings))
+
+
+def format_program_progress(done: int, total: int, elapsed_s: float) -> str:
+    """Human-readable progress line with block number, speed and ETA."""
+    done = max(0, min(int(done), int(total)))
+    pct = 100.0 * done / total if total > 0 else 0.0
+    blocks_done = min(MT35E_PROG_BLOCKS, (done + 249) // 250)
+    speed = done / elapsed_s if elapsed_s > 0 else 0.0
+    eta = (total - done) / speed if speed > 0 and done < total else 0.0
+    eta_txt = f"{int(eta) // 60:02d}:{int(eta) % 60:02d}"
+    speed_txt = f"{speed / 1024:.1f} КиБ/с" if speed > 0 else "—"
+    size_txt = f"{done / 1024:.1f}/{total / 1024:.1f} КиБ" if total else "0/0 КиБ"
+    return (
+        f"{pct:5.1f}% · блок {blocks_done}/{MT35E_PROG_BLOCKS} · "
+        f"{size_txt} · {speed_txt} · ETA {eta_txt}"
+    )
