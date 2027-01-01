@@ -1,11 +1,13 @@
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from mt35e_flasher.cli import main
+from mt35e_flasher.cli import configure_stdio, main
 from mt35e_flasher.sim import SIM_FLASH_SIZE, build_demo_flash
 
 
@@ -154,6 +156,23 @@ class CliSimTests(unittest.TestCase):
         args = build_parser().parse_args(["gui", "--sim", "--tab", "live"])
         self.assertTrue(args.sim)
         self.assertEqual(args.tab, "live")
+
+    def test_configure_stdio_sets_utf8_and_replace_errors(self):
+        class FakeStream:
+            def __init__(self):
+                self.kwargs = None
+
+            def reconfigure(self, **kwargs):
+                self.kwargs = kwargs
+
+        out, err = FakeStream(), FakeStream()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            configure_stdio()
+        self.assertEqual(out.kwargs, {"encoding": "utf-8", "errors": "replace"})
+        self.assertEqual(err.kwargs, {"encoding": "utf-8", "errors": "replace"})
+        # Streams without reconfigure (e.g. test StringIO wrappers) are tolerated.
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            configure_stdio()
 
 
 if __name__ == "__main__":

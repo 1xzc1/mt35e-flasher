@@ -220,7 +220,7 @@ python -m mt35e_flasher program ФАЙЛ.bin --transport native --port COM3 \
 `python -m mt35e_flasher checksum FILE --fix -o FIXED.bin` — до отправки каких-либо K-line
 запросов. Это защищает ЭБУ от записи образа, который заведомо вызовет ошибку КС и limp mode.
 
-На реальном ЭБУ `program` пока **не запускался** — проверен на симуляторе и в тестах (218/218).
+На реальном ЭБУ `program` пока **не запускался** — проверен на симуляторе и в тестах (220/220).
 Перед стиранием `program` автоматически делает **живой бэкап** фактического ЭБУ (491 520 байт,
 ~10–13 мин, таймаут блока 5 с) в `backups/<VIN>_<timestamp>.bin` и сохраняет идентификаторы
 `1A 80..9F` в JSON (`*_ident.json`, копия рядом с `--log`); при ошибке чтения запись отменяется.
@@ -712,7 +712,7 @@ mt35e_flasher/
   gui_logic.py   GUI-независимая логика: ImageReport, pre-flight, terminal_guard, КС-фикс, авто-shopcode
   editor.py      мини-редактор MT35E 2.1: системы EGR/E2, пороги вентилятора, сохранение с пересчётом КС
   sim.py         виртуальный адаптер и демо-ЭБУ
-tests/           218 тестов (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
+tests/           220 тестов (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
 docs/            USER_GUIDE.md, CHECKSUM.md, GUI_IMPROVEMENTS.md, OBD_READ_RESEARCH.md, screenshots/
 incoming/        дампы, кэш SPS, логи (в .gitignore)
 ```
@@ -720,15 +720,16 @@ incoming/        дампы, кэш SPS, логи (в .gitignore)
 Запуск тестов:
 
 ```bash
-python -m unittest discover -s tests    # 218 тестов, железо не требуется
+python -m unittest discover -s tests    # 220 тестов, железо не требуется
 ```
 
 Tk-сценарии (`tests/test_gui_tk.py` → `tests/gui_tk_scenarios.py`) запускаются в отдельных
 процессах (по одному Tk-root на процесс) и автоматически пропускаются, если Tk/дисплей недоступен.
 
-Проверено: macOS — 218/218 OK (включая Live данные); Windows 32-bit Python 3.10.11 — ранее `Ran 94 tests — OK (skipped=2)`
-(пропущены только 2 теста J2534-заглушки, которой нужна POSIX `.so`; оба Tk-сценария прошли),
-затем `test_mt35e_read` — 9/9 OK; новые тесты КС на Windows ещё не прогонялись.
+Проверено: macOS — `Ran 220 tests — OK (skipped=1)` (пропущен тест реального Windows API
+`test_power`). Windows 8.1, 32-bit Python 3.10.11 — `Ran 220 tests — OK (skipped=3)` (3 пропуска —
+тесты POSIX-заглушки J2534; все Tk-сценарии и реальный `test_real_windows_setthreadexecutionstate`
+с `ctypes.windll.kernel32.SetThreadExecutionState` прошли).
 
 Ключевые функции:
 

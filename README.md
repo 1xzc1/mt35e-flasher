@@ -45,6 +45,10 @@
 > * В репозитории также лежат **прошивки/дампы/кандидаты калибровок** (`incoming/dumps/`, `work/x0900001/`)
 >   и портативная сборка для Windows (`dist/windows/`). Личные логи (SPS/session logs) и сторонние
 >   проприетарные утилиты в публичный репозиторий не включены.
+> * Портативная сборка пересобрана 01.01.2027: `dist/windows/MT35E-Flasher-Windows-Portable.zip`
+>   (SHA-256 `b611db229361c7f7191de12cefef45051e0fd5891db49c50679e48e7a60b670e`); проверена на
+>   Windows 8.1 32-bit: `Ran 220 tests — OK (skipped=3)`, чистая распаковка (1974 файла, сверка
+>   SHA256SUMS — 0 расхождений), CLI `checksum`/`live --sim`/`program --sim --post-check` и GUI `--sim`.
 
 ---
 
@@ -82,7 +86,7 @@
 ```bash
 cd mt35e-flasher
 python -m pip install pyserial          # нужно только для реального адаптера в нативном USB-режиме
-python -m unittest discover -s tests    # 218 тестов, железо не требуется
+python -m unittest discover -s tests    # 220 тестов, железо не требуется
 ```
 
 Запуск из каталога проекта:
@@ -573,7 +577,7 @@ mt35e_flasher/
   gui.py            Tkinter GUI (этап 1: unlock, проверка образа, pre-flight, защита терминала)
   gui_logic.py      GUI-независимая логика: проверка образа/дампа, pre-flight, guard терминала
   sim.py            виртуальный адаптер + демо-ЭБУ
-tests/              218 юнит-тестов (без железа), включая GUI-логику, Tk-сценарии, Live данные/детектор вентилятора, чтение MT35E, живой бэкап, совместимость ПО, редактор и JSON-профили вентилятора, КС и C-заглушку J2534 DLL
+tests/              220 юнит-тестов (без железа), включая GUI-логику, Tk-сценарии, Live данные/детектор вентилятора, чтение MT35E, живой бэкап, совместимость ПО, редактор и JSON-профили вентилятора, КС и C-заглушку J2534 DLL
 ```
 
 Поток данных: `KwpClient` → `ChipSoftDevice/J2534DllDevice` → адаптер → K-line → ЭБУ.
@@ -640,7 +644,7 @@ checksum ISO 14230. `KwpClient` игнорирует loopback-эхо (`RX_TX_MSG
 python -m unittest discover -s tests -v
 ```
 
-* 218 тестов (macOS: 218/218 OK, включая Live данные; на Windows ранее 94/94 + `test_mt35e_read` 9/9 OK; новые тесты P0/P1/P2 и профилей на Windows ещё не прогонялись): протокол CHIPSOFT (кадры, статусы, фильтры, fast/five-baud, loopback, прошивка),
+* 220 тестов (macOS: `Ran 220 tests — OK (skipped=1)`; Windows 8.1 32-bit: `Ran 220 tests — OK (skipped=3)`, включая Live данные и все Tk-сценарии): протокол CHIPSOFT (кадры, статусы, фильтры, fast/five-baud, loopback, прошивка),
   KWP2000 (кодирование K-line, сервисы, NRC, загрузка/выгрузка, нестандартный maxBlock),
   FLASH-пайплайн на симуляторе (чтение, отмена, запись download/wma, pre/post-шаги, ошибки),
   прошивки (.bin/.hex, сравнение, бэкапы), CLI (все команды на `--sim`, защита записи),
@@ -656,9 +660,12 @@ python -m unittest discover -s tests -v
   и Tk-сценарии в отдельных процессах (вкладка MT35E, unlock, pre-flight, изоляция эксперим.
   вкладки, мастер прошивки, живой бэкап, чтение FLASH, редактор; без дисплея пропускаются),
   J2534 DLL-обёртка через C-заглушку (`cc`/`clang`/`gcc`, иначе тест пропускается).
-* Проверено: macOS — 218/218 OK (включая Live данные); Windows (32-bit Python 3.10.11) — ранее `Ran 94 tests — OK (skipped=2)`
-  (пропущены только 2 теста J2534-заглушки, которой нужна POSIX `.so`; оба Tk-сценария прошли),
-  затем `test_mt35e_read` 9/9 OK.
+* Проверено: macOS — `Ran 220 tests — OK (skipped=1)` (пропущен только тест реального Windows API
+  `test_power`; Live данные и Tk-сценарии идут). Windows 8.1, 32-bit Python 3.10.11 —
+  `Ran 220 tests — OK (skipped=3)` (3 пропуска — тесты POSIX-заглушки J2534; все Tk-сценарии и
+  реальный `test_real_windows_setthreadexecutionstate` с `ctypes.windll.kernel32.SetThreadExecutionState`
+  прошли). Портативная сборка `dist/windows/MT35E-Flasher-Windows-Portable.zip` пересобрана и
+  проверена на чистой папке Windows.
 * Реальный адаптер и ЭБУ в тестах не используются. Нативный протокол CHIPSOFT проверен по
   документации и юнит-тестам; J2534-обёртка — на C-заглушке. При первом подключении к реальному
   железу начните с `info` и `probe --log logs/probe.log -v`.

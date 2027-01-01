@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
 from unittest import mock
 
@@ -29,6 +30,14 @@ class PowerTests(unittest.TestCase):
             with power.keep_awake() as active:
                 self.assertFalse(active)
             self.assertEqual(mocked.call_count, 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "реальный вызов Windows API")
+    def test_real_windows_setthreadexecutionstate(self):
+        # Exercises ctypes.windll.kernel32.SetThreadExecutionState on 32-bit Python.
+        with power.keep_awake() as active:
+            self.assertTrue(active)
+        # Explicitly restore ES_CONTINUOUS as a safety net for the test runner.
+        self.assertTrue(power._set_execution_state(power.ES_CONTINUOUS))
 
 
 if __name__ == "__main__":

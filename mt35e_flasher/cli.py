@@ -1337,7 +1337,26 @@ def cmd_info_entry(args: argparse.Namespace) -> int:
     return _connect_for_info(args)
 
 
+def configure_stdio() -> None:
+    """Make console output UTF-8 and non-crashing on Windows cp1251/cp866.
+
+    Redirected stdout/stderr on a Russian Windows uses cp1251, which cannot
+    encode characters like ``→``, ``✓``, ``✗``; without this the CLI could
+    raise UnicodeEncodeError after a successful programming run.  On real
+    Windows consoles Python uses WriteConsoleW, so UTF-8 is displayed natively;
+    redirected logs also become UTF-8 instead of local code page.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
