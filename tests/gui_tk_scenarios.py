@@ -400,12 +400,137 @@ def scenario_openfix() -> None:
         _close_app(app, patches)
 
 
+def scenario_editor() -> None:
+    combo_src = ROOT / "work" / "x0900001" / "x0900001_e2_egr_off_fan108_105_480k.bin"
+    if not STOCK.exists() or not combo_src.exists():
+        raise AssertionError("стоковый или комбо-образ отсутствует")
+    app, patches, mocks = _open_app(sim=True)
+    showerror = mocks[0]
+    try:
+        app.notebook.select(app.tab_editor)
+        app.root.update()
+        assert "Редактор прошивки" in _tabs(app), _tabs(app)
+        assert str(app.btn_editor_save.cget("state")) == "disabled"
+        assert str(app.btn_editor_fan_preset.cget("state")) == "disabled"
+        # No raw hex widget on the editor tab: only system toggles and fan fields.
+        assert not hasattr(app, "editor_hex_text")
+
+        # Open an already modified image: editor must show what is actually in it.
+        combo = Path.cwd() / "combo.bin"
+        combo.write_bytes(combo_src.read_bytes())
+        with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(combo)):
+            app._editor_open()
+        app.root.update()
+        assert app.editor is not None
+        assert "combo.bin" in app.editor_file_var.get(), app.editor_file_var.get()
+        meta = app.editor_meta_var.get()
+        assert "sum16 F401" in meta and "внутр. КС OK" in meta and "модифицированный" in meta, meta
+        assert "Изменений нет" in app.editor_status_var.get(), app.editor_status_var.get()
+        # EGR off, E2 on, fan preset 108/105 — all detected from the file.
+        assert app.editor_switches["egr"]._on is False
+        assert app.editor_badges["egr"].cget("text") == "ВЫКЛ"
+        assert app.editor_switches["e2"]._on is True
+        assert app.editor_badges["e2"].cget("text") == "ВКЛ"
+        assert app.editor_badges["e2"].cget("bg") in ("#15803d", "#22c55e")
+        assert "108/105" in app.editor_fan_profile_var.get(), app.editor_fan_profile_var.get()
+        fan_vals = [v.get() for pair in app.editor_fan_vars for v in pair]
+        assert fan_vals == ["108", "105", "112", "109", "114", "111", "114", "111"], fan_vals
+        # Twinport is shown but locked (not confirmed for x0900001).
+        assert app.editor_badges["twinport"].cget("text") == "Н/Д"
+        app.editor_switches["twinport"].invoke()
+        assert app.editor_switches["twinport"]._on is False
+
+        # Toggle EGR ON -> green ВКЛ; then back OFF.
+        app.editor_switches["egr"].invoke()
+        app.root.update()
+        assert app.editor.egr_state().enabled is True
+        assert app.editor_badges["egr"].cget("text") == "ВКЛ"
+        assert app.editor_badges["egr"].cget("bg") in ("#15803d", "#22c55e")
+        app.editor_switches["egr"].invoke()
+        assert app.editor.egr_state().enabled is False
+
+        # Toggle E2 OFF and back ON.
+        app.editor_switches["e2"].invoke()
+        assert app.editor.e2_state().enabled is False
+        assert app.editor_badges["e2"].cget("text") == "ВЫКЛ"
+        app.editor_switches["e2"].invoke()
+        assert app.editor.e2_state().enabled is True
+
+        # Custom fan thresholds.
+        custom = [(100, 97), (105, 102), (108, 105), (109, 106)]
+        for i, (on_c, off_c) in enumerate(custom):
+            on_var, off_var = app.editor_fan_vars[i]
+            on_var.set(str(on_c))
+            off_var.set(str(off_c))
+        app._editor_apply_custom_fan()
+        app.root.update()
+        assert "Пользовательский" in app.editor_fan_profile_var.get()
+        assert [(s.on_c, s.off_c) for s in app.editor.fan_stages()] == custom
+        assert "несохранённые" in app.editor_status_var.get()
+        # Invalid custom values are rejected with an error dialog, state unchanged.
+        on_var, off_var = app.editor_fan_vars[0]
+        on_var.set("100")
+        off_var.set("101")
+        showerror.reset_mock()
+        app._editor_apply_custom_fan()
+        assert showerror.called, "invalid thresholds must be rejected"
+        assert [(s.on_c, s.off_c) for s in app.editor.fan_stages()] == custom
+        # Our preset button restores 108/105 -> 112/109 -> 114/111.
+        app._editor_apply_preset()
+        app.root.update()
+        assert "108/105" in app.editor_fan_profile_var.get()
+        assert [(s.on_c, s.off_c) for s in app.editor.fan_stages()] == [
+            (108, 105), (112, 109), (114, 111), (114, 111)
+        ]
+
+        # Saving writes a new file with a valid checksum; original untouched.
+        saved = Path.cwd() / "combo_edited.bin"
+        with mock.patch("mt35e_flasher.gui.filedialog.asksaveasfilename", return_value=str(saved)):
+            app._editor_save_as()
+        app.root.update()
+        assert saved.exists(), "edited file not saved"
+        assert saved.read_bytes() == combo_src.read_bytes(), "edited combo should match the candidate"
+        assert "Изменений нет" in app.editor_status_var.get(), app.editor_status_var.get()
+        assert "несохранённые" not in app.editor_meta_var.get()
+        assert app.image_path_var.get() == str(saved)
+        image_info = app.image_text.get("1.0", "end")
+        assert "sum16" in image_info and "F401" in image_info, image_info
+        log_text = app.log_text.get("1.0", "end")
+        assert "[OK] Редактор: сохранено" in log_text, log_text[-800:]
+
+        # Change something and reset -> returns to last saved state (E2 on).
+        app.editor_switches["e2"].invoke()
+        assert app.editor.e2_state().enabled is False
+        app._editor_reset()
+        app.root.update()
+        assert app.editor.e2_state().enabled is True
+        assert app.editor_switches["e2"]._on is True
+        assert "Изменений нет" in app.editor_status_var.get()
+
+        # Open stock: EGR ON (green), E2 OFF, stock fan thresholds.
+        with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(STOCK)):
+            app._editor_open()
+        app.root.update()
+        assert app.editor_switches["egr"]._on is True
+        assert app.editor_badges["egr"].cget("text") == "ВКЛ"
+        assert app.editor_badges["egr"].cget("bg") in ("#15803d", "#22c55e")
+        assert app.editor_switches["e2"]._on is False
+        assert app.editor_badges["e2"].cget("text") == "ВЫКЛ"
+        assert "Стоковый" in app.editor_fan_profile_var.get()
+        fan_vals = [v.get() for pair in app.editor_fan_vars for v in pair]
+        assert fan_vals == ["111", "108", "113", "110", "116", "113", "116", "113"], fan_vals
+        assert not showerror.called or showerror.call_count == 1  # only the intentional invalid test
+    finally:
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
     "live": scenario_live_initial,
     "wizard": scenario_wizard,
     "openfix": scenario_openfix,
+    "editor": scenario_editor,
 }
 
 

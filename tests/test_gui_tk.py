@@ -68,6 +68,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_open_image_auto_check_and_checksum_fix_offer(self):
         self._run_scenario("openfix")
 
+    def test_firmware_editor_tab_flow(self):
+        self._run_scenario("editor")
+
 
 if __name__ == "__main__":
     unittest.main()

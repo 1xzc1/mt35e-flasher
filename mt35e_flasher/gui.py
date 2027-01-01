@@ -34,6 +34,14 @@ from .gui_logic import (
     inspect_image_file,
     terminal_guard,
 )
+from .editor import (
+    FAN_MAX_TEMP_C,
+    FAN_MIN_TEMP_C,
+    FAN_STAGES,
+    FirmwareEditor,
+    default_edited_path,
+    load_image_bytes,
+)
 from .kwp import format_hex
 from .live import (
     LIVE_CHANNELS,
@@ -92,6 +100,86 @@ def _valid_shopcode_text(value: object) -> str | None:
 
 
 MONO_FONT = ("Menlo" if sys.platform == "darwin" else "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono", 11)
+
+
+if tk is not None:
+
+    class ToggleSwitch(tk.Canvas):
+        """Small clickable on/off switch drawn on a Canvas."""
+
+        def __init__(
+            self,
+            master,
+            *,
+            command: Callable[[bool], None] | None = None,
+            interactive: bool = True,
+            dark: bool = False,
+            bg: str = "#f0f0f0",
+            width: int = 52,
+            height: int = 26,
+        ) -> None:
+            super().__init__(
+                master,
+                width=width,
+                height=height,
+                highlightthickness=0,
+                borderwidth=0,
+                background=bg,
+                cursor="hand2" if interactive else "arrow",
+            )
+            self._command = command
+            self._interactive = interactive
+            self._dark = dark
+            self._on = False
+            self.bind("<Button-1>", self._on_click)
+            self._draw()
+
+        def set_state(self, on: bool, *, interactive: bool | None = None) -> None:
+            self._on = bool(on)
+            if interactive is not None:
+                self._interactive = interactive
+                try:
+                    self.configure(cursor="hand2" if interactive else "arrow")
+                except Exception:  # noqa: BLE001
+                    pass
+            self._draw()
+
+        def invoke(self) -> None:
+            if not self._interactive or self._command is None:
+                return
+            self._on = not self._on
+            self._draw()
+            self._command(self._on)
+
+        def _on_click(self, _event: object) -> None:
+            self.invoke()
+
+        def _draw(self) -> None:
+            self.delete("all")
+            w = int(self.cget("width"))
+            h = int(self.cget("height"))
+            if not self._interactive:
+                track = "#3f3f46" if self._dark else "#c7c7c7"
+                knob = "#71717a" if self._dark else "#f0f0f0"
+            elif self._on:
+                track = "#22c55e" if self._dark else "#16a34a"
+                knob = "#ffffff"
+            else:
+                track = "#52525b" if self._dark else "#9ca3af"
+                knob = "#ffffff"
+            r = h // 2
+            self.create_oval(1, 1, h - 1, h - 1, fill=track, outline=track)
+            self.create_oval(w - h + 1, 1, w - 2, h - 1, fill=track, outline=track)
+            self.create_rectangle(r, 1, w - r, h - 1, fill=track, outline=track)
+            pad = 3
+            d = h - 2 * pad
+            x = (w - h + pad + 1) if self._on else (pad + 1)
+            self.create_oval(x, pad, x + d, pad + d, fill=knob, outline=knob)
+
+else:  # pragma: no cover - only when Tkinter is unavailable
+    class ToggleSwitch:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs) -> None:
+            raise RuntimeError("Tkinter недоступен")
 
 
 class _QueueLogHandler(logging.Handler):
@@ -215,6 +303,24 @@ class MT35EApp:
         )
         self.prog_preflight_var = tk.StringVar(value="Проверка готовности не выполнялась.")
         self.prog_ready_var = tk.StringVar(value="Подключитесь к адаптеру/ЭБУ и выполните шаги 1–4.")
+        # Firmware editor tab (systems + fan thresholds, no raw hex)
+        self.editor: FirmwareEditor | None = None
+        self.editor_file_var = tk.StringVar(value="Файл не открыт")
+        self.editor_meta_var = tk.StringVar(
+            value="Нажмите «Открыть файл прошивки…» — редактор покажет системы и пороги вентилятора."
+        )
+        self.editor_status_var = tk.StringVar(value="Готово")
+        self.editor_fan_profile_var = tk.StringVar(value="Профиль: —")
+        self.editor_fan_vars: list[tuple[tk.StringVar, tk.StringVar]] = [
+            (tk.StringVar(value=""), tk.StringVar(value="")) for _ in range(FAN_STAGES)
+        ]
+        self.editor_switches: dict[str, ToggleSwitch] = {}
+        self.editor_badges: dict[str, tk.Label] = {}
+        self.editor_sys_detail_vars: dict[str, tk.StringVar] = {}
+        self._editor_dark = False
+        self._editor_bg = "#f0f0f0"
+        self._editor_locked_switches: list[ToggleSwitch] = []
+        self._editor_spinboxes: list[ttk.Spinbox] = []
         self._image_report: ImageReport | None = None
         self._image_report_path = ""
         self._preflight_report: PreflightReport | None = None
@@ -312,6 +418,9 @@ class MT35EApp:
         style.configure("Ok.TLabel", foreground="#7EE787" if dark else "#166534")
         style.configure("Section.TLabelframe.Label", font=("Helvetica", 12, "bold"))
         style.configure("Action.TButton", padding=(10, 4))
+        style.configure("RowTitle.TLabel", font=("Helvetica", 12, "bold"), foreground=fg)
+        style.configure("RowSub.TLabel", foreground=muted)
+        style.configure("EditorFile.TLabel", font=("Helvetica", 12, "bold"), foreground=fg)
 
     def _build_ui(self) -> None:
         root = self.root
@@ -369,16 +478,19 @@ class MT35EApp:
         self.tab_ecu = ttk.Frame(nb, padding=12)
         self.tab_live = ttk.Frame(nb, padding=12)
         self.tab_mt35e = ttk.Frame(nb, padding=12)
+        self.tab_editor = ttk.Frame(nb, padding=12)
         self.tab_flash = ttk.Frame(nb, padding=12)
         self.tab_log = ttk.Frame(nb, padding=12)
         nb.add(self.tab_ecu, text="  ЭБУ: идентификация и ошибки  ")
         nb.add(self.tab_live, text="  Live данные  ")
         nb.add(self.tab_mt35e, text="  Прошивка MT35E  ")
+        nb.add(self.tab_editor, text="  Редактор прошивки  ")
         nb.add(self.tab_flash, text="  KWP2000 (эксперим.)  ")
         nb.add(self.tab_log, text="  Терминал и журнал  ")
         self._build_ecu_tab()
         self._build_live_tab()
         self._build_mt35e_tab()
+        self._build_editor_tab()
         self._build_flash_tab()
         self._build_log_tab()
 
@@ -795,6 +907,211 @@ class MT35EApp:
             "Прошивка ещё не запускалась. Пройдите шаги 1–4, затем введите PROGRAM для запуска.",
         )
 
+    def _build_editor_tab(self) -> None:
+        f = self.tab_editor
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(2, weight=1)
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or self.root.cget("background")
+        except Exception:  # noqa: BLE001
+            bg = self.root.cget("background")
+        dark = self._is_dark_theme()
+        self._editor_bg = bg
+        self._editor_dark = dark
+
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="ew")
+        self.btn_editor_open = ttk.Button(
+            top, text="Открыть файл прошивки…", style="Action.TButton", command=self._editor_open
+        )
+        self.btn_editor_open.pack(side="left")
+        self.btn_editor_save = ttk.Button(
+            top, text="Сохранить как…", command=self._editor_save_as, state="disabled"
+        )
+        self.btn_editor_save.pack(side="left", padx=(8, 0))
+        self.btn_editor_reset = ttk.Button(
+            top, text="Отменить изменения", command=self._editor_reset, state="disabled"
+        )
+        self.btn_editor_reset.pack(side="left", padx=(8, 0))
+        ttk.Label(
+            top,
+            text="Файл на диске не меняется до «Сохранить как…»",
+            style="Subtitle.TLabel",
+        ).pack(side="left", padx=(12, 0))
+
+        info = ttk.Frame(f)
+        info.grid(row=1, column=0, sticky="ew", pady=(8, 6))
+        info.columnconfigure(0, weight=1)
+        ttk.Label(info, textvariable=self.editor_file_var, style="EditorFile.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(info, textvariable=self.editor_status_var).grid(row=0, column=1, sticky="e")
+        ttk.Label(
+            info,
+            textvariable=self.editor_meta_var,
+            style="Subtitle.TLabel",
+            wraplength=980,
+            justify="left",
+        ).grid(row=1, column=0, columnspan=2, sticky="w")
+
+        content = ttk.Frame(f)
+        content.grid(row=2, column=0, sticky="nsew")
+        content.columnconfigure(0, weight=1, uniform="ed")
+        content.columnconfigure(1, weight=1, uniform="ed")
+        content.rowconfigure(0, weight=1)
+
+        # --- left: systems ------------------------------------------------
+        left = ttk.LabelFrame(content, text=" Системы (вкл / выкл) ", padding=(12, 8))
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left.columnconfigure(0, weight=1)
+        systems = (
+            ("egr", "EGR — рециркуляция ОГ", "Карты открытия EGR + маски P0400 / P1405", False),
+            ("e2", "E2 — ДК2 + катализатор", "Маски P0136 (×3), P0141, P0420", False),
+            (
+                "twinport",
+                "Twinport — заслонки впускного коллектора",
+                "Отключение заслонок впускного коллектора",
+                True,
+            ),
+            (
+                "evap",
+                "EVAP — клапан продувки адсорбера",
+                "Отключение клапана продувки адсорбера",
+                True,
+            ),
+        )
+        for idx, (key, title, subtitle, locked) in enumerate(systems):
+            row = ttk.Frame(left)
+            row.grid(row=idx, column=0, sticky="ew", pady=(0, 8))
+            row.columnconfigure(1, weight=1)
+            sw = ToggleSwitch(
+                row,
+                command=(None if locked else (lambda on, k=key: self._editor_toggle_system(k, on))),
+                interactive=not locked,
+                dark=dark,
+                bg=bg,
+            )
+            sw.grid(row=0, column=0, rowspan=3, sticky="n", padx=(0, 12))
+            sw.set_state(False, interactive=not locked)
+            self.editor_switches[key] = sw
+            if locked:
+                self._editor_locked_switches.append(sw)
+            ttk.Label(row, text=title, style="RowTitle.TLabel").grid(row=0, column=1, sticky="w")
+            badge = tk.Label(
+                row,
+                text="—",
+                width=10,
+                font=("Helvetica", 10, "bold"),
+                fg="#ffffff",
+                bg="#6b7280",
+                padx=4,
+                pady=2,
+            )
+            badge.grid(row=0, column=2, sticky="e")
+            self.editor_badges[key] = badge
+            ttk.Label(
+                row,
+                text=subtitle,
+                style="RowSub.TLabel",
+                wraplength=330,
+                justify="left",
+            ).grid(row=1, column=1, columnspan=2, sticky="w")
+            detail_var = tk.StringVar(value="")
+            self.editor_sys_detail_vars[key] = detail_var
+            ttk.Label(
+                row,
+                textvariable=detail_var,
+                style="Subtitle.TLabel",
+                wraplength=430,
+                justify="left",
+            ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(1, 0))
+
+        ttk.Label(
+            left,
+            text="Показаны фактические состояния из открытого файла. Изменения применяются в памяти; "
+            "при сохранении пересчитывается внутренняя КС, все остальные байты остаются как были.",
+            style="Subtitle.TLabel",
+            wraplength=480,
+            justify="left",
+        ).grid(row=len(systems), column=0, sticky="w", pady=(2, 0))
+
+        # --- right: fan thresholds ----------------------------------------
+        right = ttk.LabelFrame(content, text=" Вентилятор охлаждения — пороги включения ", padding=(12, 8))
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right.columnconfigure(1, weight=1)
+        right.columnconfigure(2, weight=1)
+        ttk.Label(right, textvariable=self.editor_fan_profile_var, style="RowTitle.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w"
+        )
+        ttk.Label(
+            right,
+            text="Таблица H: 4 ступени, пары [выкл, вкл]. Остальные таблицы вентилятора (L/X, кондиционер) не меняются.",
+            style="Subtitle.TLabel",
+            wraplength=440,
+            justify="left",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 6))
+        fans_buttons = ttk.Frame(right)
+        fans_buttons.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self.btn_editor_fan_preset = ttk.Button(
+            fans_buttons,
+            text="Наш профиль 108/105",
+            style="Action.TButton",
+            command=self._editor_apply_preset,
+            state="disabled",
+        )
+        self.btn_editor_fan_preset.pack(side="left")
+        self.btn_editor_fan_stock = ttk.Button(
+            fans_buttons,
+            text="Стоковые пороги",
+            command=self._editor_apply_stock_fan,
+            state="disabled",
+        )
+        self.btn_editor_fan_stock.pack(side="left", padx=(8, 0))
+
+        ttk.Label(right, text="Ступень", style="RowSub.TLabel").grid(row=3, column=0, sticky="w")
+        ttk.Label(right, text="Вкл, °C", style="RowSub.TLabel").grid(row=3, column=1, sticky="w", padx=(10, 0))
+        ttk.Label(right, text="Выкл, °C", style="RowSub.TLabel").grid(row=3, column=2, sticky="w", padx=(10, 0))
+        for i in range(FAN_STAGES):
+            on_var, off_var = self.editor_fan_vars[i]
+            ttk.Label(right, text=f"Ступень {i + 1}").grid(row=4 + i, column=0, sticky="w", pady=2)
+            on_spin = ttk.Spinbox(
+                right,
+                from_=FAN_MIN_TEMP_C,
+                to=FAN_MAX_TEMP_C,
+                increment=1,
+                width=6,
+                textvariable=on_var,
+                state="disabled",
+            )
+            on_spin.grid(row=4 + i, column=1, sticky="w", padx=(10, 0), pady=2)
+            off_spin = ttk.Spinbox(
+                right,
+                from_=FAN_MIN_TEMP_C,
+                to=FAN_MAX_TEMP_C,
+                increment=1,
+                width=6,
+                textvariable=off_var,
+                state="disabled",
+            )
+            off_spin.grid(row=4 + i, column=2, sticky="w", padx=(10, 0), pady=2)
+            self._editor_spinboxes.extend([on_spin, off_spin])
+        self.btn_editor_fan_apply = ttk.Button(
+            right,
+            text="Применить свои значения",
+            command=self._editor_apply_custom_fan,
+            state="disabled",
+        )
+        self.btn_editor_fan_apply.grid(row=4 + FAN_STAGES, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        ttk.Label(
+            right,
+            text="Температура включения должна быть выше температуры выключения (гистерезис). "
+            "Наш профиль: 1 — 108/105, 2 — 112/109, 3 — 114/111, 4 — 114/111 °C.",
+            style="Subtitle.TLabel",
+            wraplength=440,
+            justify="left",
+        ).grid(row=5 + FAN_STAGES, column=0, columnspan=3, sticky="w")
+        self._editor_refresh_all()
+
     def _build_flash_tab(self) -> None:
         f = self.tab_flash
         f.columnconfigure(0, weight=1)
@@ -1015,6 +1332,7 @@ class MT35EApp:
             "ecu": self.tab_ecu,
             "live": self.tab_live,
             "mt35e": self.tab_mt35e,
+            "editor": self.tab_editor,
             "flash": self.tab_flash,
             "log": self.tab_log,
         }
@@ -2144,6 +2462,252 @@ class MT35EApp:
             return "\n".join(lines)
 
         self._spawn("verify", work, cancellable=True)
+
+    # ------------------------------------------------------------------
+    # Firmware mini editor (systems + fan thresholds, no raw hex)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _editor_state_text(state: bool | None) -> str:
+        if state is True:
+            return "ВКЛ"
+        if state is False:
+            return "ВЫКЛ"
+        return "СМЕШАННО"
+
+    def _editor_set_badge(self, key: str, text: str, kind: str) -> None:
+        dark = self._editor_dark
+        colors = {
+            "on": ("#22c55e" if dark else "#15803d", "#ffffff"),
+            "off": ("#6b7280" if dark else "#9ca3af", "#ffffff"),
+            "mixed": ("#b45309", "#ffffff"),
+            "na": ("#4b5563", "#e5e7eb"),
+        }
+        bg, fg = colors.get(kind, colors["na"])
+        badge = self.editor_badges.get(key)
+        if badge is not None:
+            badge.configure(text=text, bg=bg, fg=fg)
+
+    def _editor_set_controls_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        self.btn_editor_save.configure(state=state)
+        self.btn_editor_fan_preset.configure(state=state)
+        self.btn_editor_fan_stock.configure(state=state)
+        self.btn_editor_fan_apply.configure(state=state)
+        for spin in self._editor_spinboxes:
+            spin.configure(state=state)
+        for key in ("egr", "e2"):
+            sw = self.editor_switches.get(key)
+            if sw is not None:
+                if enabled:
+                    sw.set_state(getattr(sw, "_on", False), interactive=True)
+                else:
+                    sw.set_state(False, interactive=False)
+
+    def _editor_refresh_all(self) -> None:
+        ed = self.editor
+        if ed is None:
+            self.editor_file_var.set("Файл не открыт")
+            self.editor_meta_var.set(
+                "Нажмите «Открыть файл прошивки…» — редактор покажет системы и пороги вентилятора."
+            )
+            self.editor_status_var.set("Готово")
+            self.editor_fan_profile_var.set("Профиль: —")
+            for key in ("egr", "e2", "twinport", "evap"):
+                self.editor_sys_detail_vars[key].set("")
+                self.editor_badges[key].configure(text="—" if key in ("egr", "e2") else "Н/Д")
+                if key in ("egr", "e2"):
+                    self._editor_set_badge(key, "—", "na")
+                    self.editor_switches[key].set_state(False, interactive=False)
+                else:
+                    self._editor_set_badge(key, "Н/Д", "na")
+            self.editor_sys_detail_vars["twinport"].set(
+                "Не подтверждено для x0900001: карты/флаги не найдены — не изменяется."
+            )
+            self.editor_sys_detail_vars["evap"].set(
+                "Не подтверждено для x0900001: управление не найдено — не изменяется."
+            )
+            for on_var, off_var in self.editor_fan_vars:
+                on_var.set("")
+                off_var.set("")
+            self._editor_set_controls_enabled(False)
+            self.btn_editor_reset.configure(state="disabled")
+            return
+
+        self._editor_set_controls_enabled(True)
+        path_txt = Path(ed.path).name if ed.path else "—"
+        self.editor_file_var.set(f"Файл: {path_txt}")
+        kind = "стоковый образ SPS" if ed.is_stock else "модифицированный образ"
+        meta = (
+            f"{len(ed.data)} Б · sum16 {ed.sum16:04X} · внутр. КС OK · "
+            f"SHA-256 {ed.sha256[:16]}… · {kind}"
+        )
+        if ed.checksum_fixed_on_load:
+            meta += " · внутр. КС пересчитана в памяти"
+        if ed.has_unsaved_changes:
+            meta += " · есть несохранённые изменения"
+        self.editor_meta_var.set(meta)
+        if ed.has_unsaved_changes:
+            self.editor_status_var.set("● Есть несохранённые изменения — нажмите «Сохранить как…»")
+        elif ed.checksum_fixed_on_load:
+            self.editor_status_var.set("● Внутренняя КС исправлена в памяти — сохраните файл")
+        else:
+            self.editor_status_var.set("✓ Изменений нет")
+
+        for key, detect in (("egr", ed.egr_state), ("e2", ed.e2_state)):
+            state = detect()
+            if state.enabled is True:
+                self.editor_switches[key].set_state(True, interactive=True)
+                self._editor_set_badge(key, "ВКЛ", "on")
+            elif state.enabled is False:
+                self.editor_switches[key].set_state(False, interactive=True)
+                self._editor_set_badge(key, "ВЫКЛ", "off")
+            else:
+                self.editor_switches[key].set_state(False, interactive=True)
+                self._editor_set_badge(key, "СМЕШАННО", "mixed")
+            self.editor_sys_detail_vars[key].set(state.detail)
+        self._editor_set_badge("twinport", "Н/Д", "na")
+        self.editor_sys_detail_vars["twinport"].set(
+            "Не подтверждено для x0900001: карты/флаги не найдены — не изменяется."
+        )
+        self._editor_set_badge("evap", "Н/Д", "na")
+        self.editor_sys_detail_vars["evap"].set(
+            "Не подтверждено для x0900001: управление не найдено — не изменяется."
+        )
+
+        self.editor_fan_profile_var.set(f"Профиль: {ed.fan_profile()}")
+        stages = ed.fan_stages()
+        for i, (on_var, off_var) in enumerate(self.editor_fan_vars):
+            on_var.set(str(stages[i].on_c))
+            off_var.set(str(stages[i].off_c))
+        self.btn_editor_reset.configure(state="normal" if ed.has_unsaved_changes else "disabled")
+
+    def _editor_open(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Открыть файл прошивки для редактирования",
+            filetypes=[("Образы MT35E", "*.bin *.hex *.bin1"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            data = load_image_bytes(path)
+            editor = FirmwareEditor(data, path=path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка открытия образа", str(exc))
+            self._append_log(f"Редактор: не удалось открыть {path}: {exc}")
+            return
+        self.editor = editor
+        self._editor_refresh_all()
+        self.notebook.select(self.tab_editor)
+        note = "; внутренняя КС пересчитана в памяти" if editor.checksum_fixed_on_load else ""
+        self._append_log(
+            f"[OK] Редактор: открыт образ {path}: {len(editor.data)} Б, sum16 {editor.sum16:04X}, "
+            f"EGR {self._editor_state_text(editor.egr_state().enabled)}, "
+            f"E2 {self._editor_state_text(editor.e2_state().enabled)}, вентилятор: {editor.fan_profile()}"
+            f"{note} — выполнено"
+        )
+
+    def _editor_toggle_system(self, key: str, enabled: bool) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        if key == "egr":
+            ed.set_egr(enabled)
+            label = f"EGR → {'ВКЛ' if enabled else 'ВЫКЛ'}"
+        elif key == "e2":
+            ed.set_e2(enabled)
+            label = f"E2 → {'ВКЛ' if enabled else 'ВЫКЛ'}"
+        else:
+            return
+        self._editor_refresh_all()
+        self._append_log(f"[OK] Редактор: {label}; сохраните файл кнопкой «Сохранить как…» — выполнено")
+
+    def _editor_reset(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        ed.reset_changes()
+        self._editor_refresh_all()
+        self._append_log("[OK] Редактор: изменения отменены — выполнено")
+
+    def _editor_apply_preset(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        ed.set_fan_preset()
+        self._editor_refresh_all()
+        self._append_log(
+            "[OK] Редактор: включён профиль вентилятора 108/105 → 112/109 → 114/111 — выполнено"
+        )
+
+    def _editor_apply_stock_fan(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        ed.set_fan_stock()
+        self._editor_refresh_all()
+        self._append_log("[OK] Редактор: возвращены стоковые пороги вентилятора — выполнено")
+
+    def _editor_apply_custom_fan(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        stages: list[tuple[int, int]] = []
+        try:
+            for i, (on_var, off_var) in enumerate(self.editor_fan_vars):
+                on_c = int(on_var.get().strip())
+                off_c = int(off_var.get().strip())
+                stages.append((on_c, off_c))
+            ed.set_fan_custom(stages)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Неверные пороги вентилятора", str(exc))
+            self._append_log(f"Редактор: пороги вентилятора не применены — {exc}")
+            return
+        self._editor_refresh_all()
+        values = ", ".join(f"С{s.stage} {s.on_c}/{s.off_c}" for s in ed.fan_stages())
+        self._append_log(f"[OK] Редактор: свои пороги вентилятора применены ({values} °C) — выполнено")
+
+    def _editor_save_as(self) -> None:
+        ed = self.editor
+        if ed is None:
+            return
+        base_path = Path(ed.path) if ed.path else Path.cwd() / "firmware.bin"
+        default = default_edited_path(base_path)
+        path = filedialog.asksaveasfilename(
+            title="Сохранить отредактированный образ",
+            defaultextension=".bin",
+            initialdir=str(default.parent),
+            initialfile=default.name,
+            filetypes=[("Бинарный образ MT35E", "*.bin"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        target = Path(path).expanduser()
+        if target.suffix.lower() != ".bin":
+            target = target.with_suffix(".bin")
+        if ed.path and target.resolve() == Path(ed.path).expanduser().resolve():
+            if not messagebox.askyesno(
+                "Перезаписать исходный файл?",
+                f"Файл {target} — исходный открытый образ. Перезаписать его?",
+            ):
+                return
+        try:
+            saved = ed.save_as(target)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка сохранения", str(exc))
+            self._append_log(f"Редактор: ошибка сохранения — {exc}")
+            return
+        try:
+            report = inspect_image_file(saved)
+            self.image_path_var.set(str(saved))
+            self._set_text(self.image_text, "\n".join(report.lines()))
+            self._set_image_report(str(saved), report)
+        except Exception:  # noqa: BLE001
+            pass
+        self._editor_refresh_all()
+        self._append_log(
+            f"[OK] Редактор: сохранено {saved}; sum16 {ed.sum16:04X}; внутр. КС OK; "
+            "файл подставлен в мастер прошивки — выполнено"
+        )
 
     # ------------------------------------------------------------------
     # Flash write

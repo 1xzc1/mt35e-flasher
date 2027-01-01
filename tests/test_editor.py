@@ -1,0 +1,198 @@
+"""Tests for the mini firmware editor (systems + fan thresholds)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from mt35e_flasher.editor import (
+    EGR_MASK_WORDS,
+    FAN_PRESET_RAW,
+    FAN_STOCK_RAW,
+    FirmwareEditor,
+    default_edited_path,
+    ect_from_raw,
+    load_image_bytes,
+    raw_for_ect,
+)
+from mt35e_flasher.firmware import FirmwareError
+from mt35e_flasher.mt35e import mt35e_fix_calibration_checksum, mt35e_verify_calibration_checksum
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = ROOT / "work" / "x0900001"
+STOCK = WORK / "x0900001_safe_baseline_480k.bin"
+CAND_EGR = WORK / "x0900001_egr_off_480k.bin"
+CAND_COMBO = WORK / "x0900001_e2_egr_off_fan108_105_480k.bin"
+
+
+class EditorTests(unittest.TestCase):
+    def setUp(self):
+        if not STOCK.exists():
+            self.skipTest("стоковый образ отсутствует в work/x0900001")
+        self.stock = STOCK.read_bytes()
+        self.combo = CAND_COMBO.read_bytes() if CAND_COMBO.exists() else None
+
+    def test_stock_detection(self):
+        ed = FirmwareEditor(self.stock)
+        egr = ed.egr_state()
+        e2 = ed.e2_state()
+        self.assertIs(egr.enabled, True)
+        self.assertIs(e2.enabled, False)
+        self.assertTrue(ed.fan_is_stock())
+        self.assertEqual(ed.fan_raw(), FAN_STOCK_RAW)
+        self.assertEqual(ed.fan_profile(), "Стоковый профиль")
+        self.assertTrue(ed.is_stock)
+        self.assertFalse(ed.has_unsaved_changes)
+        self.assertEqual(ed.sum16, 0x133E)
+        stages = [(s.on_c, s.off_c) for s in ed.fan_stages()]
+        self.assertEqual(stages, [(111, 108), (113, 110), (116, 113), (116, 113)])
+
+    def test_patched_detection(self):
+        if self.combo is None:
+            self.skipTest("комбо-кандидат отсутствует")
+        ed = FirmwareEditor(self.combo)
+        self.assertIs(ed.egr_state().enabled, False)
+        self.assertIs(ed.e2_state().enabled, True)
+        self.assertTrue(ed.fan_is_preset())
+        self.assertEqual(ed.fan_raw(), FAN_PRESET_RAW)
+        self.assertIn("108/105", ed.fan_profile())
+        self.assertEqual(
+            [(s.on_c, s.off_c) for s in ed.fan_stages()],
+            [(108, 105), (112, 109), (114, 111), (114, 111)],
+        )
+        self.assertEqual(ed.sum16, 0xF401)
+
+    def test_build_combo_from_stock_matches_candidate(self):
+        if self.combo is None:
+            self.skipTest("комбо-кандидат отсутствует")
+        ed = FirmwareEditor(self.stock)
+        ed.set_egr(False)
+        ed.set_e2(True)
+        ed.set_fan_preset()
+        self.assertIs(ed.egr_state().enabled, False)
+        self.assertIs(ed.e2_state().enabled, True)
+        self.assertTrue(ed.fan_is_preset())
+        self.assertEqual(bytes(ed.data), self.combo)
+        self.assertEqual(ed.sum16, 0xF401)
+        self.assertTrue(mt35e_verify_calibration_checksum(bytes(ed.data)))
+
+    def test_restore_stock_from_combo(self):
+        if self.combo is None:
+            self.skipTest("комбо-кандидат отсутствует")
+        ed = FirmwareEditor(self.combo)
+        ed.set_egr(True)
+        ed.set_e2(False)
+        ed.set_fan_stock()
+        self.assertIs(ed.egr_state().enabled, True)
+        self.assertIs(ed.e2_state().enabled, False)
+        self.assertTrue(ed.fan_is_stock())
+        self.assertEqual(bytes(ed.data), self.stock)
+        self.assertEqual(ed.sum16, 0x133E)
+        self.assertTrue(ed.has_unsaved_changes)  # differs from the opened combo image
+
+    def test_toggle_roundtrip_on_custom_egr_maps_preserved(self):
+        # Non-stock EGR map value should survive OFF -> ON when it was active on open.
+        custom = bytearray(self.stock)
+        custom[0x72500] = 0x77
+        custom = mt35e_fix_calibration_checksum(bytes(custom))
+        ed = FirmwareEditor(custom)
+        self.assertIs(ed.egr_state().enabled, True)
+        ed.set_egr(False)
+        self.assertIs(ed.egr_state().enabled, False)
+        ed.set_egr(True)
+        self.assertEqual(ed.data[0x72500], 0x77)
+        self.assertIs(ed.egr_state().enabled, True)
+
+    def test_mixed_states_detected(self):
+        data = bytearray(self.stock)
+        data[0x72C6A:0x72C6C] = b"\x00\x00"  # one of five E2 masks
+        data[0x724D0:0x726CE] = b"\x00" * (0x726CE - 0x724D0)  # maps zero, masks stock
+        fixed = mt35e_fix_calibration_checksum(bytes(data))
+        ed = FirmwareEditor(fixed)
+        self.assertIsNone(ed.egr_state().enabled)
+        self.assertIn("смешанное", ed.egr_state().detail)
+        self.assertIsNone(ed.e2_state().enabled)
+        self.assertIn("1 из 5", ed.e2_state().detail)
+
+    def test_custom_fan_values_and_validation(self):
+        ed = FirmwareEditor(self.stock)
+        ed.set_fan_custom([(100, 97), (105, 102), (108, 105), (109, 106)])
+        stages = [(s.on_c, s.off_c) for s in ed.fan_stages()]
+        self.assertEqual(stages, [(100, 97), (105, 102), (108, 105), (109, 106)])
+        self.assertEqual(ed.fan_profile(), "Пользовательский профиль")
+        self.assertTrue(mt35e_verify_calibration_checksum(bytes(ed.data)))
+        with self.assertRaises(ValueError):
+            ed.set_fan_custom([(105, 105), (105, 102), (108, 105), (109, 106)])
+        with self.assertRaises(ValueError):
+            ed.set_fan_custom([(10, 5), (105, 102), (108, 105), (109, 106)])
+        with self.assertRaises(ValueError):
+            ed.set_fan_custom([(105, 102), (108, 105)])
+        self.assertEqual(ect_from_raw(raw_for_ect(105)), 105)
+        self.assertEqual(raw_for_ect(108), 199)
+
+    def test_save_as_and_unmodified_other_bytes(self):
+        ed = FirmwareEditor(self.stock)
+        before = bytes(ed.data)
+        ed.set_egr(False)
+        changed = bytes(ed.data)
+        # Only EGR maps/masks and checksum may differ.
+        diff = [i for i in range(len(before)) if before[i] != changed[i]]
+        allowed = set(range(0x724D0, 0x726CE)) | {0x70000, 0x70001}
+        for off in EGR_MASK_WORDS:
+            allowed.update((off, off + 1))
+        self.assertTrue(all(i in allowed for i in diff), diff[:10])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.bin"
+            saved = ed.save_as(out)
+            self.assertEqual(saved, out)
+            self.assertTrue(mt35e_verify_calibration_checksum(out.read_bytes()))
+            self.assertFalse(ed.has_unsaved_changes)
+            self.assertTrue(ed.egr_state().enabled is False)
+            self.assertEqual(ed.path, str(out))
+            # Reset restores the last saved baseline.
+            ed.set_e2(True)
+            self.assertTrue(ed.has_unsaved_changes)
+            ed.reset_changes()
+            self.assertFalse(ed.has_unsaved_changes)
+            self.assertEqual(out.read_bytes(), bytes(ed.data))
+
+    def test_load_bad_images_rejected(self):
+        with self.assertRaises(FirmwareError):
+            FirmwareEditor(b"\x00" * 1024)
+        bad_marker = bytearray(self.stock)
+        bad_marker[0x70002] = 0xAA
+        with self.assertRaises(FirmwareError):
+            FirmwareEditor(bytes(bad_marker))
+
+    def test_load_gzip_and_bad_checksum_fixed_on_load(self):
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = bytearray(self.stock)
+            data[0x100] ^= 0xFF
+            gz = Path(tmp) / "x0900001.bin1"
+            gz.write_bytes(gzip.compress(bytes(data)))
+            raw = load_image_bytes(gz)
+            self.assertEqual(len(raw), len(self.stock))
+            ed = FirmwareEditor(raw)
+            self.assertTrue(ed.checksum_fixed_on_load)
+            self.assertTrue(mt35e_verify_calibration_checksum(bytes(ed.data)))
+            self.assertEqual(ed.fan_raw(), FAN_STOCK_RAW)
+            # The unknown edit at 0x100 is preserved.
+            self.assertEqual(ed.data[0x100], self.stock[0x100] ^ 0xFF)
+
+    def test_default_edited_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "dump.bin"
+            self.assertEqual(default_edited_path(src), Path(tmp) / "dump_edited.bin")
+            (Path(tmp) / "dump_edited.bin").write_bytes(b"x")
+            self.assertEqual(default_edited_path(src), Path(tmp) / "dump_edited_2.bin")
+            self.assertEqual(
+                default_edited_path(Path(tmp) / "dump_edited.bin"),
+                Path(tmp) / "dump_edited_2.bin",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

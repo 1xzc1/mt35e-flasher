@@ -1,0 +1,341 @@
+"""Mini firmware editor for MT35E 2.1 (x0900001): system toggles + fan thresholds.
+
+Only confirmed patches are applied:
+  * EGR: zero both target-opening maps and EGR DTC masks (P0400/P1405);
+  * E2: zero rear O2 / catalyst DTC masks (P0136 x3, P0141, P0420);
+  * fan: table H (0x73398..0x7339F), four [off, on] raw pairs.
+
+The original image is never modified on disk unless the user explicitly saves
+over it; all other bytes are preserved as-is.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import re
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+from .firmware import FirmwareError, FirmwareImage, load_firmware
+from .gui_logic import MT35E_STOCK_SHA256
+from .mt35e import (
+    MT35E_CAL_CHECKSUM_MARKER,
+    MT35E_PROG_SIZE,
+    mt35e_calibration_marker,
+    mt35e_fix_calibration_checksum,
+    mt35e_image_checksum,
+    mt35e_verify_calibration_checksum,
+)
+
+# ---------------------------------------------------------------------------
+# Confirmed patch locations (x0900001)
+# ---------------------------------------------------------------------------
+
+EGR_MAP_RANGES = ((0x724D0, 0x726CE),)  # two 255-byte target-opening maps
+EGR_MASK_WORDS = (0x72CA6, 0x72CA8, 0x72CAA, 0x72CFC, 0x72CFE)
+E2_MASK_WORDS = (0x72C6A, 0x72C6C, 0x72C6E, 0x72C70, 0x72CAC)
+
+FAN_H_OFF = 0x73398
+FAN_STAGES = 4
+FAN_PRESET_NAME = "108/105 → 112/109 → 114/111"
+# [off, on] raw pairs for stages 1..4 (table H).
+FAN_PRESET_RAW: tuple[int, ...] = (195, 199, 200, 204, 203, 207, 203, 207)
+FAN_STOCK_RAW: tuple[int, ...] = (199, 203, 202, 206, 205, 209, 205, 209)
+# (on °C, off °C) for the preset, used for display/tests.
+FAN_PRESET_STAGES_C: tuple[tuple[int, int], ...] = ((108, 105), (112, 109), (114, 111), (114, 111))
+FAN_MIN_TEMP_C = 40
+FAN_MAX_TEMP_C = 140
+
+# Stock EGR maps (zlib+base64, 510 bytes) used to restore EGR ON when the opened
+# file already has them zeroed (e.g. an EGR-off candidate).
+_STOCK_EGR_MAPS = zlib.decompress(
+    base64.b64decode(
+        "eNqN0G0LgjAQB/BBDKIXCW4+nc71oCste2AVlQV+/0/VRagnQfR/dz/utt0Y+44EAElBawCH1JBh9IQT0NjD+bADxnw0HJHjUStQvLNQYXsT7DCreRJ1I9barZnFIYFjuUwjn0CVY0MH0tpNlkLQgWOM+Q1/RCTKE1MC9bO5F0oQaJpzoSSF284o3+uhviL0L2X1w5a5BgLX/XpBlmO3U5nPkqA/43IolimQQ8/4Xyr0ejhVBiekJJDr2BeCAG7vue6negFpnRx7"
+    )
+)
+assert len(_STOCK_EGR_MAPS) == 0x726CE - 0x724D0
+
+_STOCK_EGR_MASKS: dict[int, bytes] = {
+    0x72CA6: b"\x43\x01",
+    0x72CA8: b"\x43\x01",
+    0x72CAA: b"\x23\x01",
+    0x72CFC: b"\x43\x01",
+    0x72CFE: b"\x43\x01",
+}
+_STOCK_E2_MASKS: dict[int, bytes] = {off: b"\x43\x01" for off in E2_MASK_WORDS}
+
+_EDITED_SUFFIX_RE = re.compile(r"_edited(_\d+)?$")
+
+
+# ---------------------------------------------------------------------------
+# Fan temperature helpers (same model as fan_threshold_model.py)
+# ---------------------------------------------------------------------------
+
+def ect_from_raw(raw: int) -> int:
+    """Displayed ECT °C for a table-H raw threshold value (E09=194)."""
+    return ((int(raw) - 1) * 3) // 4 - 40
+
+
+def raw_for_ect(temp_c: int) -> int:
+    """Find the table-H byte whose ECT display best matches ``temp_c``."""
+    if isinstance(temp_c, bool) or not isinstance(temp_c, int):
+        raise ValueError("температура должна быть целым числом °C")
+    if not (FAN_MIN_TEMP_C <= temp_c <= FAN_MAX_TEMP_C):
+        raise ValueError(
+            f"температура {temp_c} °C вне диапазона {FAN_MIN_TEMP_C}..{FAN_MAX_TEMP_C} °C"
+        )
+    best_raw = 0
+    best_diff = 10**9
+    for raw in range(256):
+        diff = abs(ect_from_raw(raw) - temp_c)
+        if diff < best_diff:
+            best_diff = diff
+            best_raw = raw
+            if diff == 0:
+                break
+    if best_diff != 0:
+        raise ValueError(f"невозможно представить {temp_c} °C порогом таблицы H")
+    return best_raw
+
+
+@dataclass(frozen=True)
+class ToggleState:
+    """Boolean system state detected in the image (None = mixed/unknown)."""
+
+    enabled: bool | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class FanStageC:
+    stage: int
+    on_c: int
+    off_c: int
+
+
+class FirmwareEditor:
+    """In-memory editor for a 480 KiB MT35E 2.1 image."""
+
+    def __init__(self, data: bytes, *, path: str | Path | None = None) -> None:
+        loaded = bytes(data)
+        if len(loaded) != MT35E_PROG_SIZE:
+            raise FirmwareError(
+                f"размер образа {len(loaded)} байт не равен {MT35E_PROG_SIZE} (480 КиБ)"
+            )
+        if mt35e_calibration_marker(loaded) != MT35E_CAL_CHECKSUM_MARKER:
+            raise FirmwareError(
+                f"маркер 0x{mt35e_calibration_marker(loaded):02X} не равен 0xDC — "
+                "это не образ MT35E 2.1"
+            )
+        self.loaded_bytes = loaded
+        self.path: str | None = str(path) if path is not None else None
+        self.checksum_fixed_on_load = not mt35e_verify_calibration_checksum(loaded)
+        baseline = mt35e_fix_calibration_checksum(loaded)
+        self._baseline = bytearray(baseline)
+        self.data = bytearray(baseline)
+
+        maps_active = any(b != 0 for start, end in EGR_MAP_RANGES for b in baseline[start:end])
+        masks_active = any(
+            bytes(baseline[off : off + 2]) != b"\x00\x00" for off in EGR_MASK_WORDS
+        )
+        if maps_active:
+            start, end = EGR_MAP_RANGES[0]
+            self._egr_maps_on = bytes(baseline[start:end])
+        else:
+            self._egr_maps_on = _STOCK_EGR_MAPS
+        self._egr_masks_on = {
+            off: (bytes(baseline[off : off + 2]) if masks_active else _STOCK_EGR_MASKS[off])
+            for off in EGR_MASK_WORDS
+        }
+        e2_active = any(
+            bytes(baseline[off : off + 2]) != b"\x00\x00" for off in E2_MASK_WORDS
+        )
+        self._e2_masks_off = {
+            off: (bytes(baseline[off : off + 2]) if e2_active else _STOCK_E2_MASKS[off])
+            for off in E2_MASK_WORDS
+        }
+
+    # -- metadata ----------------------------------------------------------
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+    @property
+    def sum16(self) -> int:
+        return mt35e_image_checksum(bytes(self.data))
+
+    @property
+    def is_stock(self) -> bool:
+        return self.sha256 == MT35E_STOCK_SHA256
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        return bytes(self.data) != bytes(self._baseline)
+
+    def _recalc_checksum(self) -> None:
+        self.data = bytearray(mt35e_fix_calibration_checksum(bytes(self.data)))
+
+    def reset_changes(self) -> None:
+        self.data = bytearray(self._baseline)
+
+    # -- EGR ---------------------------------------------------------------
+    def _egr_maps_zero(self) -> bool:
+        return all(b == 0 for start, end in EGR_MAP_RANGES for b in self.data[start:end])
+
+    def _egr_masks_zero(self) -> bool:
+        return all(bytes(self.data[off : off + 2]) == b"\x00\x00" for off in EGR_MASK_WORDS)
+
+    def egr_state(self) -> ToggleState:
+        maps_zero = self._egr_maps_zero()
+        masks_zero = self._egr_masks_zero()
+        if maps_zero and masks_zero:
+            return ToggleState(False, "EGR отключён: карты открытия и маски P0400/P1405 обнулены")
+        if not maps_zero and not masks_zero:
+            return ToggleState(True, "EGR активен: карты открытия и маски P0400/P1405 на месте")
+        parts = []
+        parts.append("карты открытия обнулены" if maps_zero else "карты открытия не нулевые")
+        parts.append("маски DTC обнулены" if masks_zero else "маски DTC не нулевые")
+        return ToggleState(None, "EGR: смешанное состояние (" + ", ".join(parts) + ")")
+
+    def set_egr(self, enabled: bool) -> None:
+        if enabled:
+            start, end = EGR_MAP_RANGES[0]
+            self.data[start:end] = self._egr_maps_on
+            for off, value in self._egr_masks_on.items():
+                self.data[off : off + 2] = value
+        else:
+            for start, end in EGR_MAP_RANGES:
+                self.data[start:end] = b"\x00" * (end - start)
+            for off in EGR_MASK_WORDS:
+                self.data[off : off + 2] = b"\x00\x00"
+        self._recalc_checksum()
+
+    # -- E2 ----------------------------------------------------------------
+    def _e2_masks_zero(self) -> bool:
+        return all(bytes(self.data[off : off + 2]) == b"\x00\x00" for off in E2_MASK_WORDS)
+
+    def e2_state(self) -> ToggleState:
+        zero_count = sum(
+            1 for off in E2_MASK_WORDS if bytes(self.data[off : off + 2]) == b"\x00\x00"
+        )
+        if zero_count == len(E2_MASK_WORDS):
+            return ToggleState(True, "E2 включён: маски P0136/P0141/P0420 обнулены")
+        if zero_count == 0:
+            return ToggleState(False, "E2 выключен: маски P0136/P0141/P0420 активны")
+        return ToggleState(
+            None, f"E2: смешанное состояние ({zero_count} из {len(E2_MASK_WORDS)} масок обнулено)"
+        )
+
+    def set_e2(self, enabled: bool) -> None:
+        for off in E2_MASK_WORDS:
+            self.data[off : off + 2] = b"\x00\x00" if enabled else self._e2_masks_off[off]
+        self._recalc_checksum()
+
+    # -- fan ---------------------------------------------------------------
+    def fan_raw(self) -> tuple[int, ...]:
+        return tuple(self.data[FAN_H_OFF : FAN_H_OFF + 2 * FAN_STAGES])
+
+    def fan_stages(self) -> list[FanStageC]:
+        raw = self.fan_raw()
+        return [
+            FanStageC(
+                stage=i + 1,
+                on_c=ect_from_raw(raw[2 * i + 1]),
+                off_c=ect_from_raw(raw[2 * i]),
+            )
+            for i in range(FAN_STAGES)
+        ]
+
+    def fan_profile(self) -> str:
+        raw = self.fan_raw()
+        if raw == FAN_PRESET_RAW:
+            return f"Наш профиль {FAN_PRESET_NAME}"
+        if raw == FAN_STOCK_RAW:
+            return "Стоковый профиль"
+        return "Пользовательский профиль"
+
+    def fan_is_preset(self) -> bool:
+        return self.fan_raw() == FAN_PRESET_RAW
+
+    def fan_is_stock(self) -> bool:
+        return self.fan_raw() == FAN_STOCK_RAW
+
+    def _set_fan_raw(self, values: Sequence[int]) -> None:
+        if len(values) != 2 * FAN_STAGES:
+            raise ValueError(f"нужно {2 * FAN_STAGES} байт таблицы H")
+        raw = []
+        for value in values:
+            if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 255):
+                raise ValueError(f"некорректный raw-порог {value!r}")
+            raw.append(value)
+        for i in range(FAN_STAGES):
+            off_raw, on_raw = raw[2 * i], raw[2 * i + 1]
+            if on_raw <= off_raw:
+                raise ValueError(f"ступень {i + 1}: порог включения должен быть выше выключения")
+        self.data[FAN_H_OFF : FAN_H_OFF + 2 * FAN_STAGES] = bytes(raw)
+        self._recalc_checksum()
+
+    def set_fan_preset(self) -> None:
+        self._set_fan_raw(FAN_PRESET_RAW)
+
+    def set_fan_stock(self) -> None:
+        self._set_fan_raw(FAN_STOCK_RAW)
+
+    def set_fan_custom(self, stages: Sequence[tuple[int, int]]) -> None:
+        """Set stages as (on °C, off °C) pairs; validates hysteresis and range."""
+        if len(stages) != FAN_STAGES:
+            raise ValueError(f"нужно {FAN_STAGES} ступени")
+        raw: list[int] = []
+        for i, pair in enumerate(stages):
+            try:
+                on_c, off_c = int(pair[0]), int(pair[1])
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"ступень {i + 1}: нужны два целых значения °C") from exc
+            if on_c <= off_c:
+                raise ValueError(
+                    f"ступень {i + 1}: температура включения ({on_c}) должна быть выше выключения ({off_c})"
+                )
+            raw.append(raw_for_ect(off_c))
+            raw.append(raw_for_ect(on_c))
+        self._set_fan_raw(raw)
+
+    # -- saving ------------------------------------------------------------
+    def save_as(self, path: str | Path) -> Path:
+        target = Path(path).expanduser()
+        self._recalc_checksum()
+        FirmwareImage(data=bytes(self.data)).write_atomic(target)
+        self.path = str(target)
+        self._baseline = bytearray(self.data)
+        self.loaded_bytes = bytes(self.data)
+        self.checksum_fixed_on_load = False
+        return target
+
+
+def default_edited_path(path: str | Path) -> Path:
+    """Choose a new ``<name>_edited.bin`` path without overwriting existing files."""
+    p = Path(path).expanduser()
+    base = _EDITED_SUFFIX_RE.sub("", p.stem) or p.stem
+    target = p.with_name(f"{base}_edited.bin")
+    n = 2
+    while target.exists():
+        target = p.with_name(f"{base}_edited_{n}.bin")
+        n += 1
+    return target
+
+
+def load_image_bytes(path: str | Path) -> bytes:
+    """Load .bin/.hex or a gzip-compressed SPS .bin1 cache file as raw bytes."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        raise FirmwareError(f"файл не найден: {p}")
+    raw = p.read_bytes()
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(raw)
+        except OSError as exc:
+            raise FirmwareError(f"{p}: не удалось распаковать gzip: {exc}") from exc
+    return load_firmware(p).data
