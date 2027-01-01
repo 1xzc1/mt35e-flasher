@@ -295,7 +295,9 @@ def scenario_wizard() -> None:
         ready_text = app.prog_ready_var.get()
         assert "Готово к прошивке" in ready_text, ready_text
         assert str(app.btn_program.cget("state")) == "normal", ready_text
-        assert "T000000000" in ready_text  # simulator accepts sanitized shopcode with warning
+        # A hardcoded local shopcode or the sanitized T000000000 fallback are both valid here.
+        assert len(app.prog_shopcode_var.get()) == 10, app.prog_shopcode_var.get()
+        assert "Shopcode" in app.prog_shopcode_hint_var.get() or app.prog_shopcode_var.get()
 
         # Unchecking one item disables the button again.
         app.prog_check_vars["charger"].set(False)

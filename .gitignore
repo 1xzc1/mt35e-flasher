@@ -19,3 +19,6 @@ incoming/sps_dump/
 incoming/Delco/
 
 # Firmware dumps, candidates and Windows dist ARE tracked in this repository.
+
+# Local build-time overrides (real shopcode and similar; never publish)
+mt35e_flasher/local_config.py

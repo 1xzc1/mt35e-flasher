@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
 import queue
 import sys
 import threading
@@ -73,6 +74,22 @@ except Exception as exc:  # pragma: no cover
     _TK_IMPORT_ERROR = exc
 else:
     _TK_IMPORT_ERROR = None
+
+try:  # local build override (file is gitignored and not part of the public repo)
+    from .local_config import HARDCODED_SHOPCODE as _LOCAL_HARDCODED_SHOPCODE
+except Exception:  # noqa: BLE001
+    _LOCAL_HARDCODED_SHOPCODE = None
+
+
+def _valid_shopcode_text(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    default = MT35E_DEFAULT_SHOPCODE.decode("ascii")
+    if len(text) == 10 and text.isascii() and text.isalnum() and text != default:
+        return text
+    return None
+
 
 MONO_FONT = ("Menlo" if sys.platform == "darwin" else "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono", 11)
 
@@ -167,7 +184,16 @@ class MT35EApp:
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
             extra_shop_dirs = [exe_dir, exe_dir.parent]
-        detected_shopcode, self._shopcode_source = detect_local_shopcode(extra_dirs=extra_shop_dirs)
+        env_shopcode = _valid_shopcode_text(os.environ.get("MT35E_SHOPCODE"))
+        hard_shopcode = _valid_shopcode_text(_LOCAL_HARDCODED_SHOPCODE)
+        if env_shopcode:
+            detected_shopcode = env_shopcode
+            self._shopcode_source = "переменная окружения MT35E_SHOPCODE"
+        elif hard_shopcode:
+            detected_shopcode = hard_shopcode
+            self._shopcode_source = "жёстко задан в сборке"
+        else:
+            detected_shopcode, self._shopcode_source = detect_local_shopcode(extra_dirs=extra_shop_dirs)
         self.prog_shopcode_var = tk.StringVar(
             value=detected_shopcode or MT35E_DEFAULT_SHOPCODE.decode("ascii")
         )

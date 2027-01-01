@@ -351,12 +351,13 @@
   прошивки заблокирован с подсказкой распаковать.
 - **Шаг 2. Данные**: VIN, shopcode, дата `YYYY-MM-DD`. Валидация — `validate_program_fields`
   (`gui_logic.py`): 17/10 ASCII, дата BCD; для реального ЭБУ shopcode `T000000000` запрещён
-  (в симуляторе допускается с предупреждением). Shopcode определяется автоматически при запуске
-  через `detect_local_shopcode`: `MT35E_SHOPCODE` → `shopcode.txt` (cwd, exe-папка/родитель,
-  `%APPDATA%\MT35EFlasher`, `~/.config/mt35e-flasher`) → SPS `VIT2*.txt` в `~/sps/spsDebug`
-  (на Windows также в `C:\Users\*\sps\spsDebug`) → `FLASH_PLAN.txt` / `MT35E_FLASH_PLAN.txt`
-  (включая рабочий стол). Значение по умолчанию `T000000000` никогда не считается найденным;
-  источник показывается в подсказке шага 2 и в журнале.
+  (в симуляторе допускается с предупреждением). Shopcode определяется при запуске так: переменная
+  `MT35E_SHOPCODE` → локальный файл сборки `mt35e_flasher/local_config.py` (`HARDCODED_SHOPCODE`,
+  в `.gitignore`, значение не публикуется) → `detect_local_shopcode`: `shopcode.txt` (cwd,
+  exe-папка/родитель, `%APPDATA%\MT35EFlasher`, `~/.config/mt35e-flasher`) → SPS `VIT2*.txt`
+  в `~/sps/spsDebug` (на Windows также в `C:\Users\*\sps\spsDebug`) → `FLASH_PLAN.txt` /
+  `MT35E_FLASH_PLAN.txt` (включая рабочий стол). Значение по умолчанию `T000000000` никогда не
+  считается найденным; источник показывается в подсказке шага 2 и в журнале.
 - **Шаг 3. Чек-лист готовности** (обязательные галочки): «Подключено зарядное устройство»,
   «Напряжение в норме (13.8–14.2 В)», «Питание ноутбука от сети», «Адаптер подключён к
   автомобилю и ПК», «SPS/Tech2Win закрыты», «Зажигание ON, двигатель не запущен», «Понимаю:
