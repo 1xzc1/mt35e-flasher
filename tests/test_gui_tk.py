@@ -83,6 +83,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_gui_read_mt35e_flash_button(self):
         self._run_scenario("mt35e_read")
 
+    def test_gui_recovery_mode_with_fresh_backup(self):
+        self._run_scenario("recovery_gui")
+
 
 if __name__ == "__main__":
     unittest.main()

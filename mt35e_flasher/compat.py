@@ -5,7 +5,9 @@ The stock ``x0900001`` image keeps a small catalog at the end of the image
 ``ptr:u32 LE | length:u8 | type:u8 | pad:u16``.  Type ``6`` entries are ASCII
 tokens pointing into the image (TriCore addresses ``0xA0008000 + file_offset``):
 engine code (``Z16XEP``), software family (``D06001``), part number
-(``12249823 JY``) and calibration code (``FHWC``).
+(``12249823 JY``) and calibration code (``FHWC``) — this set is an example for
+the ``x0900001`` image; other MT35E 2.1 revisions may carry different tokens,
+which are always parsed from the image catalog rather than hard-coded here.
 
 The real MT35E ``1A 80`` record (after SPS) contains the same tokens, so they
 can be compared before allowing a write.  This does not identify the gearbox

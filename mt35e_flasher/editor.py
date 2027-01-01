@@ -156,11 +156,13 @@ def validate_fan_stages(stages: Sequence[Sequence[int]]) -> tuple[tuple[int, int
     return tuple(out)
 
 
-def default_fan_profiles_path() -> Path:
+def default_fan_profiles_path(base_dir: str | Path | None = None) -> Path:
     """Local JSON preset store (override with ``MT35E_FAN_PROFILES``)."""
     env = os.environ.get(FAN_PROFILES_ENV, "").strip()
     if env:
         return Path(env).expanduser()
+    if base_dir is not None:
+        return Path(base_dir).expanduser() / FAN_PROFILES_FILENAME
     return Path(FAN_PROFILES_FILENAME)
 
 
@@ -611,8 +613,13 @@ class FirmwareEditor:
         report = self.changes_report(saved_path=target)
         FirmwareImage(data=bytes(self.data)).write_atomic(target)
         report_path = changes_report_path_for(target)
-        report_path.write_text(report, encoding="utf-8")
-        self.changes_report_path = report_path
+        try:
+            report_path.write_text(report, encoding="utf-8")
+            self.changes_report_path = report_path
+        except OSError:
+            # The firmware image is already saved; a failed human-readable
+            # report must not leave the editor in a stale "unsaved" state.
+            self.changes_report_path = None
         self.path = str(target)
         self._baseline = bytearray(self.data)
         self.loaded_bytes = bytes(self.data)

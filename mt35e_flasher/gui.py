@@ -6,6 +6,7 @@ import csv
 import logging
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -50,13 +51,15 @@ from .editor import (
     save_fan_profile,
     validate_fan_stages,
 )
-from .backup import check_backup_target, make_live_backup
+from .app_paths import resolve_data_root
+from .backup import check_backup_target, make_live_backup, validate_existing_backup
 from .compat import check_software_compat
 from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
 from .j2534 import discover_j2534_dlls, is_chipsoft_info
 from .kwp import format_hex
 from .postcheck import PostProgramCheckResult, run_post_program_check
 from .power import keep_awake
+from .recovery import RecoveryBackup, find_recent_backup, load_recovery_pair
 from .live import (
     FAN_STATUS_OFFSET,
     LIVE_CHANNELS,
@@ -78,6 +81,7 @@ from .mt35e import (
     MT35E_PROG_SIZE,
     MT35EProgrammingResult,
     FlashError,
+    IdentificationResult,
     decode_ident_value,
     identify_ecu,
     mt35e_program_flash,
@@ -89,7 +93,15 @@ from .mt35e import (
     write_flash_download,
     write_flash_wma,
 )
-from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
+from .session import (
+    EcuSession,
+    check_battery,
+    ensure_flash_voltage,
+    open_j2534,
+    open_native,
+    open_sim,
+    resolve_transport,
+)
 from .transport import TransportError, discover_ports
 
 try:  # pragma: no cover - import guard
@@ -244,6 +256,12 @@ class MT35EApp:
         self.busy_name = ""
         self.cancel_event = threading.Event()
         self._force_write_ecu = False
+        self.data_root = resolve_data_root()
+        self.backups_dir = self.data_root / "backups"
+        self.logs_dir = self.data_root / "logs"
+        self._op_log_fh = None
+        self._op_log_handler: logging.FileHandler | None = None
+        self._op_log_path: Path | None = None
 
         # --- logging ------------------------------------------------------
         self.logger = logging.getLogger("mt35e")
@@ -330,6 +348,11 @@ class MT35EApp:
         self.prog_ready_var = tk.StringVar(value="Подключитесь к адаптеру/ЭБУ и выполните шаги 1–4.")
         self._last_program_result: MT35EProgrammingResult | None = None
         self._postcheck_result: PostProgramCheckResult | None = None
+        self._recovery_backup: RecoveryBackup | None = None
+        self.prog_recovery_var = tk.StringVar(value="")
+        self.skip_backup_var = tk.BooleanVar(value=False)
+        self.skip_backup_path_var = tk.StringVar(value="")
+        self.skip_backup_text_var = tk.StringVar(value="")
         # Firmware editor tab (systems + fan thresholds, no raw hex)
         self.editor: FirmwareEditor | None = None
         self.editor_file_var = tk.StringVar(value="Файл не открыт")
@@ -348,7 +371,7 @@ class MT35EApp:
         self._editor_bg = "#f0f0f0"
         self._editor_locked_switches: list[ToggleSwitch] = []
         self._editor_spinboxes: list[ttk.Spinbox] = []
-        self.fan_profiles_path = default_fan_profiles_path()
+        self.fan_profiles_path = default_fan_profiles_path(base_dir=self.data_root)
         self._fan_profiles: list[FanProfile] = []
         self._donation_window: tk.Toplevel | None = None
         self._donation_link = ""
@@ -421,8 +444,8 @@ class MT35EApp:
     # ------------------------------------------------------------------
     def _open_log_file(self) -> Path | None:
         try:
-            log_dir = Path("logs")
-            log_dir.mkdir(exist_ok=True)
+            log_dir = self.logs_dir
+            log_dir.mkdir(parents=True, exist_ok=True)
             path = log_dir / f"gui_{time.strftime('%Y%m%d-%H%M%S')}.log"
             fh = logging.FileHandler(path, encoding="utf-8")
             fh.setLevel(logging.DEBUG)
@@ -740,7 +763,31 @@ class MT35EApp:
         self._build_program_wizard_tab()
 
     def _build_mt35e_checks_tab(self) -> None:
-        f = self.tab_mt35e_checks
+        outer = self.tab_mt35e_checks
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or self.root.cget("background")
+        except Exception:  # noqa: BLE001
+            bg = self.root.cget("background")
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0, background=bg)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        self._checks_canvas = canvas
+        f = ttk.Frame(canvas, padding=8)
+        win = canvas.create_window((0, 0), window=f, anchor="nw")
+
+        def _on_checks_configure(_event: object) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _on_checks_canvas_configure(event: object) -> None:
+            canvas.itemconfigure(win, width=getattr(event, "width", 0))
+
+        f.bind("<Configure>", _on_checks_configure)
+        canvas.bind("<Configure>", _on_checks_canvas_configure)
+
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
         f.rowconfigure(1, weight=1)
@@ -1003,6 +1050,44 @@ class MT35EApp:
             wraplength=470,
             justify="left",
         ).grid(row=1, column=0, sticky="w", pady=(1, 0))
+        self.btn_recovery = ttk.Button(
+            s4,
+            text="Восстановление прерванной прошивки…",
+            command=self._do_recovery_mode,
+        )
+        self.btn_recovery.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        ttk.Label(
+            s4,
+            textvariable=self.prog_recovery_var,
+            style="Danger.TLabel",
+            wraplength=650,
+            justify="left",
+        ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(5, 0))
+        skip_row = ttk.Frame(s4)
+        skip_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        ttk.Checkbutton(
+            skip_row,
+            text="Пропустить живой бэкап (у меня уже есть актуальный бэкап)",
+            variable=self.skip_backup_var,
+            command=self._refresh_skip_backup_note,
+        ).pack(side="left")
+        self.skip_backup_entry = ttk.Entry(
+            skip_row, textvariable=self.skip_backup_path_var, width=34
+        )
+        self.skip_backup_entry.pack(side="left", padx=(6, 4))
+        self.skip_backup_entry.bind("<FocusOut>", lambda _e: self._refresh_skip_backup_note())
+        self.skip_backup_entry.bind("<Return>", lambda _e: self._refresh_skip_backup_note())
+        self.btn_skip_backup_browse = ttk.Button(
+            skip_row, text="…", width=3, command=self._browse_skip_backup
+        )
+        self.btn_skip_backup_browse.pack(side="left")
+        ttk.Label(
+            s4,
+            textvariable=self.skip_backup_text_var,
+            style="Subtitle.TLabel",
+            wraplength=720,
+            justify="left",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         # --- step 5: execution, steps and result --------------------------
         s5 = ttk.LabelFrame(
@@ -1488,6 +1573,8 @@ class MT35EApp:
             self.btn_mt35e_read,
             self.btn_mt35e_read_browse,
             self.btn_prog_preflight,
+            self.btn_recovery,
+            self.btn_skip_backup_browse,
             self.btn_prog_read_shopcode,
             self.btn_read,
             self.btn_verify,
@@ -1513,7 +1600,11 @@ class MT35EApp:
         self.rb_real.configure(state=rb_state)
         self.rb_sim.configure(state=rb_state)
         self.expert_check.configure(state=rb_state)
-        self.btn_cancel.configure(state="normal" if (self.busy and self.busy_name in ("read", "verify")) else "disabled")
+        self.btn_cancel.configure(
+            state="normal"
+            if (self.busy and self.busy_name in ("read", "verify", "mt35e_read"))
+            else "disabled"
+        )
         self.btn_live_stop.configure(state="normal" if (self.busy and self.busy_name == "live") else "disabled")
         self.btn_live_save.configure(state="normal" if (idle and self._live_log_samples) else "disabled")
         live_idle = "normal" if idle else "disabled"
@@ -1530,6 +1621,7 @@ class MT35EApp:
             self.prog_shopcode_entry,
             self.prog_date_entry,
             self.mt35e_read_entry,
+            self.skip_backup_entry,
         ):
             w.configure(state=entry_state)
         check_state = "normal" if (connected and idle) else "disabled"
@@ -1622,6 +1714,56 @@ class MT35EApp:
         self.log_text.insert("end", text.rstrip("\n") + "\n")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+        if self._op_log_fh is not None:
+            try:
+                stamp = time.strftime("%H:%M:%S")
+                self._op_log_fh.write(f"{stamp} {text.rstrip()}\n")
+                self._op_log_fh.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _open_program_log(self, vin: str) -> None:
+        """Create a per-operation log next to backups: <VIN>_<timestamp>_program.log."""
+        self._close_program_log()
+        try:
+            self.backups_dir.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_-]+", "_", vin or "ECU").strip("_")[:32] or "ECU"
+            path = self.backups_dir / f"{safe}_{time.strftime('%Y%m%d-%H%M%S')}_program.log"
+            fh = open(path, "a", encoding="utf-8")
+            handler = logging.FileHandler(path, encoding="utf-8")
+            handler.setLevel(logging.DEBUG)
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+            )
+            self.logger.addHandler(handler)
+            self._op_log_fh = fh
+            self._op_log_handler = handler
+            self._op_log_path = path
+            self._append_log(f"Лог операции прошивки: {path}")
+        except Exception as exc:  # noqa: BLE001
+            self._op_log_fh = None
+            self._op_log_handler = None
+            self._op_log_path = None
+            self._append_log(f"Не удалось создать лог операции прошивки: {exc}")
+
+    def _close_program_log(self) -> None:
+        handler, self._op_log_handler = self._op_log_handler, None
+        if handler is not None:
+            try:
+                self.logger.removeHandler(handler)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                handler.close()
+            except Exception:  # noqa: BLE001
+                pass
+        fh, self._op_log_fh = self._op_log_fh, None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._op_log_path = None
 
     def _clear_log(self) -> None:
         self.log_text.configure(state="normal")
@@ -1689,6 +1831,7 @@ class MT35EApp:
         self._preflight_image_path = ""
         self._last_program_result = None
         self._postcheck_result = None
+        self._clear_recovery_mode()
         self.prog_preflight_var.set("Режим изменён — выполните «Проверить готовность» заново.")
         self._update_actions()
 
@@ -1759,7 +1902,7 @@ class MT35EApp:
             self._do_image_check()
 
     def _browse_mt35e_read_path(self) -> None:
-        default = str(Path("backups") / f"ecu_read_{time.strftime('%Y%m%d-%H%M%S')}.bin")
+        default = str(self.backups_dir / f"ecu_read_{time.strftime('%Y%m%d-%H%M%S')}.bin")
         path = filedialog.asksaveasfilename(
             title="Куда сохранить прочитанный FLASH ЭБУ",
             defaultextension=".bin",
@@ -1776,9 +1919,18 @@ class MT35EApp:
             return
         out_text = self.mt35e_read_path_var.get().strip()
         if not out_text:
-            out_text = str(Path("backups") / f"ecu_read_{time.strftime('%Y%m%d-%H%M%S')}.bin")
+            out_text = str(self.backups_dir / f"ecu_read_{time.strftime('%Y%m%d-%H%M%S')}.bin")
             self.mt35e_read_path_var.set(out_text)
         out = Path(out_text).expanduser()
+        if out.exists() and out.is_dir():
+            messagebox.showerror("Неверный путь", f"{out} — это папка, укажите имя файла .bin.")
+            return
+        try:
+            check_backup_target(out.parent)
+        except FlashError as exc:
+            messagebox.showerror("Запись дампа невозможна", str(exc))
+            self._append_log(f"Чтение MT35E отменено: {exc}")
+            return
         if out.exists() and not messagebox.askyesno(
             "Перезаписать файл?",
             f"Файл {out} уже существует. Перезаписать его прочитанным образом?",
@@ -1804,9 +1956,12 @@ class MT35EApp:
                     last["done"] = done
                     self.q.put(("mt35e_read_progress", done, total, now - started))
 
-            with keep_awake():
+            with keep_awake(), session.keepalive_suspended():
                 data = mt35e_read_flash(
-                    session.client, progress=prog_cb, block_timeout_ms=5000
+                    session.client,
+                    progress=prog_cb,
+                    cancel=self.cancel_event.is_set,
+                    block_timeout_ms=5000,
                 )
                 img = FirmwareImage(data=data)
                 saved = img.write_atomic(out)
@@ -1896,25 +2051,28 @@ class MT35EApp:
     # Programming wizard (step-by-step)
     # ------------------------------------------------------------------
     def _on_wizard_wheel(self, event: object) -> None:
-        """Scroll the programming wizard with the mouse wheel when hovered."""
-        canvas = getattr(self, "_wizard_canvas", None)
-        if canvas is None:
-            return
+        """Scroll the programming/checks canvases with the mouse wheel when hovered."""
+        canvas = None
         try:
-            if not canvas.winfo_ismapped():
-                return
             x, y = self.root.winfo_pointerxy()
             target = self.root.winfo_containing(x, y)
-            inside = False
-            widget = target
-            while widget is not None:
-                if widget is canvas:
-                    inside = True
+            for candidate in (
+                getattr(self, "_wizard_canvas", None),
+                getattr(self, "_checks_canvas", None),
+            ):
+                if candidate is None or not candidate.winfo_ismapped():
+                    continue
+                widget = target
+                while widget is not None:
+                    if widget is candidate:
+                        canvas = candidate
+                        break
+                    widget = getattr(widget, "master", None)
+                if canvas is not None:
                     break
-                widget = getattr(widget, "master", None)
-            if not inside:
-                return
         except Exception:  # noqa: BLE001
+            return
+        if canvas is None:
             return
         num = getattr(event, "num", None)
         if num == 4:
@@ -2112,6 +2270,8 @@ class MT35EApp:
         self.progress_text_var.set("Pre-flight: проверка готовности…")
         self._refresh_program_state()
 
+        recovery = self._recovery_backup
+
         def work() -> PreflightReport:
             mv, vwarn = check_battery(session.device)
             voltage_mv: int | None = mv if mv > 0 else None
@@ -2136,29 +2296,153 @@ class MT35EApp:
                 vin = ident.vin
                 shopcode = ident.shopcode
                 prog_date = ident.programming_date
-            software_compat = None
+            image_bytes: bytes | None = None
             if image is not None and image.is_prog_size:
                 try:
                     image_bytes = load_image_bytes(image_path)
-                    raw80 = ident.values.get(0x80, b"") if ident is not None else b""
-                    software_compat = check_software_compat(image_bytes, raw80)
                 except Exception:  # noqa: BLE001
-                    software_compat = None
+                    image_bytes = None
+            software_compat = None
+            if image_bytes is not None:
+                raw80 = ident.values.get(0x80, b"") if ident is not None else b""
+                software_compat = check_software_compat(image_bytes, raw80)
+            ecu_ok = bool(ident and ident.looks_like_mt35e)
+            ecu_error_effective = ident_error
+            ecu_summary_effective = ecu_summary
+            vin_effective, shop_effective, date_effective = vin, shopcode, prog_date
+            recovery_used = False
+
+            if recovery is not None:
+                live_ok = bool(
+                    ecu_ok and software_compat is not None and software_compat.ok
+                )
+                if not live_ok:
+                    # 1A 80 may be unavailable/garbled after an interrupted erase:
+                    # prove the selected image against the backup's 1A 80 tokens.
+                    compat_backup = (
+                        check_software_compat(image_bytes, recovery.raw_ident_80)
+                        if image_bytes is not None
+                        else None
+                    )
+                    if compat_backup is not None and compat_backup.ok:
+                        recovery_used = True
+                        software_compat = compat_backup
+                        ecu_ok = True
+                        ecu_error_effective = None
+                        ecu_summary_effective = (
+                            "РЕЖИМ ВОССТАНОВЛЕНИЯ: 1A 80 недоступен/не совпадает; "
+                            f"токены, VIN/Shopcode из бэкапа {recovery.backup_path.name}"
+                        )
+                        vin_effective = vin or recovery.vin
+                        shop_effective = shopcode or recovery.shopcode
+                        date_effective = prog_date or recovery.programming_date
+                    else:
+                        software_compat = compat_backup
             return build_preflight_report(
                 image=image,
                 image_error=image_error,
                 voltage_mv=voltage_mv,
                 voltage_warning=vwarn,
-                ecu_is_mt35e=bool(ident and ident.looks_like_mt35e),
-                ecu_summary=ecu_summary,
-                vin=vin,
-                ecu_error=ident_error,
-                shopcode=shopcode,
-                prog_date=prog_date,
+                ecu_is_mt35e=ecu_ok,
+                ecu_summary=ecu_summary_effective,
+                vin=vin_effective,
+                ecu_error=ecu_error_effective,
+                shopcode=shop_effective,
+                prog_date=date_effective,
                 software_compat=software_compat,
             )
 
         self._spawn("preflight", work)
+
+    def _refresh_skip_backup_note(self) -> None:
+        if not hasattr(self, "skip_backup_text_var"):
+            return
+        if not self.skip_backup_var.get():
+            self.skip_backup_text_var.set("")
+            return
+        path = self.skip_backup_path_var.get().strip()
+        if not path:
+            self.skip_backup_text_var.set(
+                "✗ Укажите существующий файл бэкапа ровно 491 520 байт (валидная внутренняя КС)."
+            )
+            return
+        try:
+            check = validate_existing_backup(path)
+        except FlashError as exc:
+            self.skip_backup_text_var.set(f"✗ {exc}")
+            return
+        self.skip_backup_text_var.set("✓ Бэкап проверен: " + check.line())
+
+    def _browse_skip_backup(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите существующий живой бэкап ЭБУ (491 520 байт)",
+            filetypes=[("Бинарный образ MT35E", "*.bin"), ("Все файлы", "*.*")],
+        )
+        if path:
+            self.skip_backup_path_var.set(path)
+            self.skip_backup_var.set(True)
+            self._refresh_skip_backup_note()
+
+    def _clear_recovery_mode(self, *, log: bool = False) -> None:
+        if self._recovery_backup is None:
+            return
+        name = self._recovery_backup.backup_path.name
+        self._recovery_backup = None
+        self.prog_recovery_var.set("")
+        if log:
+            self._append_log(f"Режим восстановления: выключен (бэкап {name}).")
+
+    def _do_recovery_mode(self) -> None:
+        """Explicitly select a fresh live backup for interrupted-flash recovery."""
+        session = self._require_session()
+        if session is None or self.busy:
+            return
+        rb = find_recent_backup(self.backups_dir)
+        if rb is None:
+            messagebox.showwarning(
+                "Восстановление прерванной прошивки",
+                f"В папке {self.backups_dir} не найдено валидной пары "
+                "<...>.bin + <...>_ident.json за последние 2 часа "
+                "(размер 491 520 байт, верная внутренняя КС, SHA-256 и токены 1A 80).\n\n"
+                "Если бэкап старше 2 часов, режим восстановления недоступен — "
+                "используйте актуальный живой бэкап.",
+            )
+            self._append_log("Режим восстановления: свежий валидный бэкап не найден.")
+            return
+        lines = rb.lines() + [
+            "",
+            "ВНИМАНИЕ: это явный режим восстановления после прерванной прошивки.",
+            "1A 80 на ЭБУ может не отвечать или не совпадать — тогда совместимость",
+            "проверяется по токенам из _ident.json этого бэкапа, а живой бэкап",
+            "пропускается (используется уже снятый проверенный файл).",
+            "Продолжить?",
+        ]
+        if not messagebox.askyesno(
+            "Восстановление прерванной прошивки", "\n".join(lines), icon="warning"
+        ):
+            return
+        self._recovery_backup = rb
+        if rb.vin:
+            self.prog_vin_var.set(rb.vin)
+        if rb.shopcode:
+            self.prog_shopcode_var.set(rb.shopcode)
+            self._shopcode_source = f"бэкап восстановления {rb.backup_path.name}"
+            self.prog_shopcode_hint_var.set(
+                "Shopcode из бэкапа восстановления; можно изменить вручную."
+            )
+        self.prog_recovery_var.set(
+            f"⚠ Режим восстановления: {rb.backup_path.name} "
+            f"(VIN {rb.vin}, shopcode {rb.shopcode}); 1A 80 может быть недоступен"
+        )
+        self._preflight_report = None
+        self._preflight_image_path = ""
+        self.prog_preflight_var.set("Режим восстановления: выполните «Проверить готовность».")
+        self._append_log(
+            "[OK] Режим восстановления: выбран проверенный бэкап "
+            f"{rb.backup_path} (SHA-256 {rb.sha256[:16]}…, sum16 {rb.sum16:04X}, "
+            f"VIN {rb.vin}, shopcode {rb.shopcode}) — выполнено"
+        )
+        self._refresh_program_state()
 
     def _do_program(self) -> None:
         session = self._require_session()
@@ -2199,17 +2483,42 @@ class MT35EApp:
             f"Дата    : {prog_date or 'сегодня'}",
         ]
         if real:
-            try:
-                target = check_backup_target(Path("backups"))
-            except FlashError as exc:
-                messagebox.showerror("Живой бэкап невозможен", str(exc))
-                self._append_log(f"Прошивка отменена: {exc}")
-                return
+            target = None
+            skip_backup = bool(self.skip_backup_var.get())
+            existing_backup = None
+            if self._recovery_backup is None:
+                if skip_backup:
+                    try:
+                        existing_backup = validate_existing_backup(
+                            self.skip_backup_path_var.get().strip()
+                        )
+                    except FlashError as exc:
+                        messagebox.showerror("Пропуск живого бэкапа невозможен", str(exc))
+                        self._append_log(f"Прошивка отменена: {exc}")
+                        return
+                    plan_lines.append(
+                        "Живой бэкап: ПРОПУЩЕН по галочке; используется существующий файл: "
+                        + existing_backup.line()
+                    )
+                else:
+                    try:
+                        target = check_backup_target(self.backups_dir)
+                    except FlashError as exc:
+                        messagebox.showerror("Живой бэкап невозможен", str(exc))
+                        self._append_log(f"Прошивка отменена: {exc}")
+                        return
+                    plan_lines.append(f"Папка бэкапа: {target.line()}.")
+            else:
+                plan_lines += [
+                    f"РЕЖИМ ВОССТАНОВЛЕНИЯ: используется бэкап {self._recovery_backup.backup_path.name}",
+                    "Живой бэкап перед стиранием пропускается (бэкап уже проверен).",
+                ]
             plan_lines += [
                 "",
                 "!!! РЕАЛЬНЫЙ ЭБУ: стирание FLASH и запись 491 520 байт. Ориентировочно 9–12 минут.",
-                "Перед стиранием — живой бэкап 491 520 байт (~10–13 мин) и JSON идентификаторов.",
-                f"Папка бэкапа: {target.line()}.",
+                "Перед стиранием — живой бэкап 491 520 байт (~10–13 мин) и JSON идентификаторов."
+                if (self._recovery_backup is None and not skip_backup)
+                else "Перед стиранием — проверка напряжения и переход к записи.",
                 "Не выключайте зажигание, питание и USB до завершения записи.",
             ]
             answer = simpledialog.askstring(
@@ -2280,81 +2589,219 @@ class MT35EApp:
         )
         self.prog_progress_pct.set(0.0)
         self.prog_progress_var.set("0.0% · подготовка…")
+        self._open_program_log(vin)
         self._append_log(
             f"Мастер прошивки: старт ({'РЕАЛЬНЫЙ ЭБУ' if real else 'симулятор'}), "
             f"файл {img.name}, SHA-256 {img.sha256[:16]}…, VIN {vin}, shopcode {shopcode}, "
             f"дата {prog_date or 'сегодня'}."
         )
+        recovery = self._recovery_backup
+        skip_backup = bool(self.skip_backup_var.get())
+        skip_backup_path = self.skip_backup_path_var.get().strip()
 
         def work() -> MT35EProgrammingResult:
-            with keep_awake():
+            with keep_awake(), session.keepalive_suspended():
+                voltage_check = None
                 if real:
-                    mv, warn = check_battery(session.device)
-                    if mv and mv < 10_500:
-                        raise FlashError(f"напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена")
+                    mv, warn = ensure_flash_voltage(session.device, allow_low=False)
                     if warn:
                         self.q.put(("prog_info", f"Внимание: {warn}"))
-                    ident = identify_ecu(session.client, ids=(0x80, 0x81, 0x82, 0x90))
-                    if not ident.looks_like_mt35e:
-                        raise FlashError("ЭБУ не опознан как MT35E/Delphi — запись отменена")
-                    compat = check_software_compat(img.data, ident.values.get(0x80, b""))
-                    if not compat.ok:
-                        raise FlashError(
-                            "Совместимость ПО не подтверждена: " + compat.summary + " — запись отменена"
-                        )
-                    self.q.put(("prog_step", "Повторная проверка ЭБУ, ПО и питания перед записью — выполнено"))
-
-                    target = check_backup_target(Path("backups"))
-                    self.q.put(("prog_info", f"Проверка папки бэкапа: {target.line()}"))
-                    self.q.put(
-                        (
-                            "prog_info",
-                            "Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт (~10–13 мин, "
-                            "в индикаторе — «прошло» и ETA)…",
-                        )
+                    voltage_check = lambda: ensure_flash_voltage(  # noqa: E731
+                        session.device, allow_low=False
                     )
-                    bstart = time.monotonic()
-                    blast = {"last": 0.0}
-
-                    def bprog(done: int, total: int) -> None:
-                        now = time.monotonic()
-                        if done >= total or now - blast["last"] >= 0.15:
-                            blast["last"] = now
-                            self.q.put(("backup_progress", done, total, now - bstart))
-
-                    def bstep(message: str) -> None:
-                        self.q.put(("prog_step", message))
-
-                    backup = make_live_backup(
-                        session.client,
-                        out_dir=Path("backups"),
-                        log_path=self.log_path,
-                        progress=bprog,
-                        step=bstep,
-                        reset_delay_s=0.8 if not session.simulated else 0.0,
-                        settle_delay_s=0.5 if not session.simulated else 0.0,
-                        adapter_label=session.device.summary(),
-                        voltage_mv=mv or None,
-                    )
-                    self.q.put(
-                        (
-                            "prog_info",
-                            f"Живой бэкап сохранён: {backup.backup_path} "
-                            f"({format_size(backup.size)}, SHA-256 {backup.sha256[:16]}…, "
-                            f"sum16 {backup.sum16:04X}, сток: {'да' if backup.is_stock else 'нет'})",
+                    ident = None
+                    try:
+                        ident = identify_ecu(
+                            session.client, ids=(0x80, 0x81, 0x82, 0x90)
                         )
+                    except Exception as exc:  # noqa: BLE001
+                        if recovery is None:
+                            raise
+                        self.q.put(
+                            (
+                                "prog_info",
+                                "Режим восстановления: 1A 80/90 не прочитаны "
+                                f"({exc}); используются токены бэкапа",
+                            )
+                        )
+                    if ident is None:
+                        ident = IdentificationResult()
+                    raw80_live = ident.values.get(0x80, b"")
+                    live_compat = (
+                        check_software_compat(img.data, raw80_live) if raw80_live else None
                     )
-                    ident_line = f"Идентификаторы 1A 80..9F сохранены: {backup.ident_json_path}"
-                    if backup.log_ident_json_path is not None:
-                        ident_line += f" (копия рядом с логом: {backup.log_ident_json_path})"
-                    self.q.put(("prog_info", ident_line))
+                    live_ok = bool(
+                        ident.looks_like_mt35e
+                        and live_compat is not None
+                        and live_compat.ok
+                    )
+                    if recovery is None:
+                        if not ident.looks_like_mt35e:
+                            raise FlashError("ЭБУ не опознан как MT35E/Delphi — запись отменена")
+                        compat = check_software_compat(img.data, raw80_live)
+                        if not compat.ok:
+                            raise FlashError(
+                                "Совместимость ПО не подтверждена: "
+                                + compat.summary
+                                + " — запись отменена"
+                            )
+                        self.q.put(
+                            (
+                                "prog_step",
+                                "Повторная проверка ЭБУ, ПО и питания перед записью — выполнено",
+                            )
+                        )
+                    else:
+                        try:
+                            load_recovery_pair(
+                                recovery.backup_path,
+                                recovery.ident_json_path,
+                                max_age_hours=None,
+                            )
+                        except ValueError as exc:
+                            raise FlashError(
+                                f"Режим восстановления: бэкап больше не валиден: {exc}"
+                            ) from exc
+                        if live_ok:
+                            self.q.put(
+                                (
+                                    "prog_info",
+                                    "Режим восстановления: ЭБУ отвечает на 1A 80, токены совпадают",
+                                )
+                            )
+                        else:
+                            compat_b = check_software_compat(img.data, recovery.raw_ident_80)
+                            if not compat_b.ok:
+                                raise FlashError(
+                                    "Режим восстановления: токены 1A 80 из бэкапа не совпадают "
+                                    "с образом: " + compat_b.summary + " — запись отменена"
+                                )
+                            self.q.put(
+                                (
+                                    "prog_info",
+                                    "Режим восстановления: 1A 80 недоступен/не совпадает; "
+                                    f"используются токены/VIN/Shopcode из бэкапа "
+                                    f"{recovery.backup_path.name}",
+                                )
+                            )
+                        self.q.put(
+                            (
+                                "prog_step",
+                                "Режим восстановления: проверка ЭБУ/ПО по бэкапу — выполнено",
+                            )
+                        )
+
+                    if recovery is not None:
+                        self.q.put(
+                            (
+                                "prog_info",
+                                "Режим восстановления: живой бэкап пропущен, используется "
+                                f"проверенный бэкап {recovery.backup_path.name} "
+                                f"(SHA-256 {recovery.sha256[:16]}…, sum16 {recovery.sum16:04X})",
+                            )
+                        )
+                        self.q.put(
+                            (
+                                "prog_step",
+                                "Режим восстановления: живой бэкап пропущен "
+                                "(используется существующий проверенный бэкап) — выполнено",
+                            )
+                        )
+                    elif skip_backup:
+                        try:
+                            existing = validate_existing_backup(skip_backup_path)
+                        except FlashError as exc:
+                            raise FlashError(
+                                f"Пропуск живого бэкапа невозможен: {exc} — запись отменена"
+                            ) from exc
+                        self.q.put(
+                            (
+                                "prog_info",
+                                "Живой бэкап пропущен по галочке пользователя: используется "
+                                f"существующий проверенный бэкап {existing.line()}",
+                            )
+                        )
+                        self.q.put(
+                            (
+                                "prog_step",
+                                "Живой бэкап пропущен (используется существующий проверенный "
+                                "файл, 491 520 байт, КС OK) — выполнено",
+                            )
+                        )
+                    else:
+                        target = check_backup_target(self.backups_dir)
+                        self.q.put(("prog_info", f"Проверка папки бэкапа: {target.line()}"))
+                        self.q.put(
+                            (
+                                "prog_info",
+                                "Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт "
+                                "(~10–13 мин, в индикаторе — «прошло» и ETA)…",
+                            )
+                        )
+                        bstart = time.monotonic()
+                        blast = {"last": 0.0}
+
+                        def bprog(done: int, total: int) -> None:
+                            now = time.monotonic()
+                            if done >= total or now - blast["last"] >= 0.15:
+                                blast["last"] = now
+                                self.q.put(("backup_progress", done, total, now - bstart))
+
+                        def bstep(message: str) -> None:
+                            self.q.put(("prog_step", message))
+
+                        backup = make_live_backup(
+                            session.client,
+                            out_dir=self.backups_dir,
+                            log_path=self.log_path,
+                            progress=bprog,
+                            step=bstep,
+                            reset_delay_s=0.8 if not session.simulated else 0.0,
+                            settle_delay_s=0.5 if not session.simulated else 0.0,
+                            adapter_label=session.device.summary(),
+                            voltage_mv=mv or None,
+                        )
+                        self.q.put(
+                            (
+                                "prog_info",
+                                f"Живой бэкап сохранён: {backup.backup_path} "
+                                f"({format_size(backup.size)}, SHA-256 {backup.sha256[:16]}…, "
+                                f"sum16 {backup.sum16:04X}, "
+                                f"сток: {'да' if backup.is_stock else 'нет'})",
+                            )
+                        )
+                        ident_line = (
+                            f"Идентификаторы 1A 80..9F сохранены: {backup.ident_json_path}"
+                        )
+                        if backup.log_ident_json_path is not None:
+                            ident_line += (
+                                f" (копия рядом с логом: {backup.log_ident_json_path})"
+                            )
+                        self.q.put(("prog_info", ident_line))
+                        self.q.put(
+                            (
+                                "prog_step",
+                                "Живой бэкап ЭБУ и идентификаторы 1A 80..9F сохранены — выполнено",
+                            )
+                        )
+                    mv2, warn2 = ensure_flash_voltage(session.device, allow_low=False)
+                    if warn2:
+                        self.q.put(("prog_info", f"Внимание: {warn2}"))
                     self.q.put(
                         (
                             "prog_step",
-                            "Живой бэкап ЭБУ и идентификаторы 1A 80..9F сохранены — выполнено",
+                            f"Повторная проверка питания перед стиранием: "
+                            f"{mv2 / 1000.0:.2f} В — выполнено",
                         )
                     )
-                    self.q.put(("prog_reset", "Живой бэкап завершён, начинаю запись…"))
+                    self.q.put(
+                        (
+                            "prog_reset",
+                            "Живой бэкап завершён, начинаю запись…"
+                            if recovery is None
+                            else "Режим восстановления: начинаю запись…",
+                        )
+                    )
 
                 started = time.monotonic()
                 state = {"last": 0.0}
@@ -2379,6 +2826,7 @@ class MT35EApp:
                     step_timeout_ms=5000,
                     block_timeout_ms=5000,
                     reset_delay_s=0.0 if session.simulated else 0.8,
+                    voltage_check=voltage_check,
                 )
 
         self._spawn("program", work)
@@ -2770,7 +3218,8 @@ class MT35EApp:
         if self.live_csv_var.get():
             text = self.live_csv_path_var.get().strip()
             if not text:
-                text = str(Path("logs") / f"live_{time.strftime('%Y%m%d-%H%M%S')}.csv")
+                self.logs_dir.mkdir(parents=True, exist_ok=True)
+                text = str(self.logs_dir / f"live_{time.strftime('%Y%m%d-%H%M%S')}.csv")
                 self.live_csv_path_var.set(text)
             csv_path = Path(text).expanduser()
 
@@ -3682,7 +4131,13 @@ class MT35EApp:
                 if rep.vin and not self.prog_vin_var.get().strip():
                     self.prog_vin_var.set(rep.vin)
                 if rep.shopcode:
-                    self._apply_ecu_shopcode(rep.shopcode)
+                    if (
+                        self._recovery_backup is not None
+                        and rep.shopcode == self._recovery_backup.shopcode
+                    ):
+                        self.prog_shopcode_var.set(rep.shopcode)
+                    else:
+                        self._apply_ecu_shopcode(rep.shopcode)
                 if rep.ok:
                     details: list[str] = []
                     if rep.voltage_mv:
@@ -3769,6 +4224,12 @@ class MT35EApp:
             )
             self._last_program_result = res
             self._postcheck_result = None
+            if self._recovery_backup is not None:
+                self._append_log(
+                    "[OK] Прошивка в режиме восстановления завершена "
+                    f"(бэкап {self._recovery_backup.backup_path.name}) — выполнено"
+                )
+                self._clear_recovery_mode()
             if self.mode_var.get() == "real":
                 post = (
                     "Дальше: нажмите «Проверить после записи (1A 80/90 + DTC)» — блок должен "
@@ -3793,9 +4254,16 @@ class MT35EApp:
                 "Прошивка выполнена — для повторной записи выполните проверку готовности заново."
             )
             self.prog_check_vars["risk"].set(False)
+            self.skip_backup_var.set(False)
+            self._refresh_skip_backup_note()
             self._update_actions()
             self._scroll_wizard_to_bottom()
-            messagebox.showinfo("Прошивка MT35E завершена", summary + "\n\n" + post)
+            op_log = self._op_log_path
+            self._close_program_log()
+            messagebox.showinfo(
+                "Прошивка MT35E завершена",
+                summary + "\n\n" + post + (f"\n\nЛог операции: {op_log}" if op_log else ""),
+            )
             return
         elif name == "postcheck":
             self.busy = False
@@ -3898,6 +4366,7 @@ class MT35EApp:
             self.progress_text_var.set("Ошибка прошивки MT35E — подробности в журнале")
             self._update_actions()
             self._scroll_wizard_to_bottom()
+            self._close_program_log()
             messagebox.showerror("Ошибка прошивки MT35E", message)
             return
         if name == "live":
@@ -4146,7 +4615,7 @@ class MT35EApp:
                 pass
 
     def _on_cancel(self) -> None:
-        if self.busy_name in ("read", "verify"):
+        if self.busy_name in ("read", "verify", "mt35e_read"):
             self.cancel_event.set()
             self.progress_text_var.set("Отмена…")
             self._append_log("Запрошена отмена операции.")
@@ -4156,6 +4625,7 @@ class MT35EApp:
     # ------------------------------------------------------------------
     def _on_close(self) -> None:
         self._donation_close()
+        self._close_program_log()
         if self.busy and self.busy_name == "program":
             messagebox.showwarning(
                 "Идёт прошивка MT35E",

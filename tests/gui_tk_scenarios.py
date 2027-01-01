@@ -568,7 +568,7 @@ def scenario_editor() -> None:
         # Local JSON fan presets: save current thresholds, load, delete.
         import json as _json
 
-        assert app.fan_profiles_path == Path("fan_profiles.json")
+        assert app.fan_profiles_path.resolve() == (Path.cwd() / "fan_profiles.json").resolve()
         with mock.patch(
             "mt35e_flasher.gui.simpledialog.askstring", return_value="Термостат 92 °C"
         ):
@@ -771,6 +771,28 @@ def scenario_backup_gui() -> None:
         assert "0x80" in payload["identifiers"]
         assert "Прошивка MT35E завершена" in app.prog_result_text.get("1.0", "end")
         assert not showerror.called, showerror.call_args
+
+        # Second run with the explicit "skip live backup" checkbox: a valid
+        # existing 491 520-byte backup must be selected and validated.
+        existing_backup = Path.cwd() / "existing_backup.bin"
+        existing_backup.write_bytes(STOCK.read_bytes())
+        app.skip_backup_var.set(True)
+        app.skip_backup_path_var.set(str(existing_backup))
+        app._refresh_skip_backup_note()
+        assert "✓ Бэкап проверен" in app.skip_backup_text_var.get(), app.skip_backup_text_var.get()
+        app._start_program_worker(
+            app.session, img, "W0L0TEST000000001", "T123456789", "2026-12-31", True
+        )
+        _pump(
+            app,
+            lambda: not app.busy
+            and "Прошивка MT35E завершена" in app.prog_result_text.get("1.0", "end"),
+            timeout=25.0,
+        )
+        steps2 = app.prog_steps_text.get("1.0", "end")
+        assert "Живой бэкап пропущен по галочке пользователя" in steps2, steps2
+        assert "существующий проверенный файл" in steps2, steps2
+        assert not showerror.called, showerror.call_args
     finally:
         _close_app(app, patches)
 
@@ -812,6 +834,105 @@ def scenario_mt35e_read() -> None:
         _close_app(app, patches)
 
 
+def scenario_recovery_gui() -> None:
+    import hashlib
+    import json
+
+    from mt35e_flasher.backup import build_identifiers_payload
+    from mt35e_flasher.firmware import load_firmware
+    from mt35e_flasher.mt35e import identify_ecu, mt35e_image_checksum
+    from mt35e_flasher.session import open_sim
+    from mt35e_flasher.sim import SimulatedMT35EEcu
+
+    if not STOCK.exists():
+        raise AssertionError("стоковый дамп отсутствует")
+    data = STOCK.read_bytes()
+    tmp_ecu = SimulatedMT35EEcu()
+    tmp_session = open_sim(ecu=tmp_ecu)
+    try:
+        ident = identify_ecu(tmp_session.client, ids=(0x80,))
+    finally:
+        tmp_session.close()
+    bdir = Path.cwd() / "backups"
+    bdir.mkdir(exist_ok=True)
+    stem = "W0L0TEST000000001_20270101-120000"
+    bin_path = bdir / f"{stem}.bin"
+    bin_path.write_bytes(data)
+    payload = build_identifiers_payload(
+        ident,
+        backup_path=bin_path,
+        sha256=hashlib.sha256(data).hexdigest(),
+        sum16=mt35e_image_checksum(data),
+        size=len(data),
+        is_stock=True,
+    )
+    json_path = bdir / f"{stem}_ident.json"
+    json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    app, patches, mocks = _open_app(sim=True)
+    showerror, showinfo, showwarning, askyesno = mocks
+    try:
+        app.image_path_var.set(str(STOCK))
+        app._do_image_check()
+        app.root.update()
+        app._on_connect()
+        _pump(app, lambda: not app.busy and app.session is not None)
+        assert app.session is not None and app.session.adapter is not None
+        # Simulate half-erased ECU: 1A 80 returns garbage without image tokens.
+        sim_ecu = app.session.adapter.ecu
+        sim_ecu.ident_80_record = b"BROKEN-1A80"
+        askyesno.reset_mock()
+        askyesno.return_value = True
+        app._do_recovery_mode()
+        app.root.update()
+        assert app._recovery_backup is not None
+        assert "Режим восстановления" in app.prog_recovery_var.get(), app.prog_recovery_var.get()
+        assert app.prog_vin_var.get() == "W0L0TEST000000001", app.prog_vin_var.get()
+        assert app.prog_shopcode_var.get() == "T123456789", app.prog_shopcode_var.get()
+        assert "бэкапа восстановления" in app.prog_shopcode_hint_var.get()
+
+        app._do_preflight()
+        _pump(app, lambda: not app.busy)
+        pre = app.preflight_text.get("1.0", "end")
+        assert "РЕЖИМ ВОССТАНОВЛЕНИЯ" in pre, pre
+        assert "✓ Совместимость ПО" in pre, pre
+        assert "Проверка пройдена" in app.prog_preflight_var.get(), app.prog_preflight_var.get()
+        assert "бэкапа восстановления" in app.prog_shopcode_hint_var.get()
+
+        for key in (
+            "charger", "voltage", "laptop_power", "adapter_connected",
+            "sps_closed", "ignition_on", "risk",
+        ):
+            app.prog_check_vars[key].set(True)
+        app._refresh_program_state()
+        app._start_program_worker(
+            app.session,
+            load_firmware(STOCK),
+            app.prog_vin_var.get(),
+            app.prog_shopcode_var.get(),
+            app.prog_date_var.get(),
+            True,
+        )
+        _pump(
+            app,
+            lambda: not app.busy
+            and "Прошивка MT35E завершена" in app.prog_result_text.get("1.0", "end"),
+            timeout=25.0,
+        )
+        steps = app.prog_steps_text.get("1.0", "end")
+        assert "Режим восстановления: живой бэкап пропущен" in steps, steps
+        assert "Режим восстановления: 1A 80 недоступен/не совпадает" in steps, steps
+        assert app._recovery_backup is None
+        assert not showerror.called, showerror.call_args
+        logs = list(bdir.glob("*_program.log"))
+        assert logs, "per-operation program log not created"
+        log_text = logs[0].read_text(encoding="utf-8")
+        assert "Режим восстановления" in log_text, log_text[-2000:]
+        assert "Прошивка MT35E завершена" in log_text, log_text[-2000:]
+    finally:
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
@@ -823,6 +944,7 @@ _SCENARIOS = {
     "j2534": scenario_j2534_select,
     "backup_gui": scenario_backup_gui,
     "mt35e_read": scenario_mt35e_read,
+    "recovery_gui": scenario_recovery_gui,
 }
 
 

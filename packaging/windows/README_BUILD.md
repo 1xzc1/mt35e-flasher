@@ -1,7 +1,7 @@
 # Сборка портативного Windows-пакета MT35E Flasher
 
-Пакет: `dist/windows/MT35E-Flasher-Windows-Portable.zip` (18 149 944 байт)
-SHA-256 zip: `b611db229361c7f7191de12cefef45051e0fd5891db49c50679e48e7a60b670e`
+Пакет: `dist/windows/MT35E-Flasher-Windows-Portable.zip` (18 177 381 байт)
+SHA-256 zip: `195b4a281a70752d3d58e48d55094edf88c009c0728c479ea4bd99bcbdf11fc7`
 
 Пересобран: 01.01.2027 на Windows 8.1, Python 3.10.11 **32-bit**, PyInstaller (onedir).
 
@@ -20,8 +20,9 @@ SHA-256 zip: `b611db229361c7f7191de12cefef45051e0fd5891db49c50679e48e7a60b670e`
 2. Разложить в `C:\mt35e_work\build\`:
    - `gui_entry.py`, `cli_entry.py`, `build_portable.py`, `README_WINDOWS.txt` из `packaging/windows/`;
    - папку `files/` с `README_FILES.txt`, baseline, кандидатами и отчётами из `work/x0900001/`.
-3. Исходники приложения — в `C:\mt35e-flasher\mt35e_flasher\` (включая локальный
-   `local_config.py`, если нужен хардкод shopcode; в git он не попадает).
+3. Исходники приложения — в `C:\mt35e-flasher\mt35e_flasher\`. Локальный `local_config.py`
+   (gitignored) можно держать для запуска из исходников, но `build_portable.py` исключает
+   `mt35e_flasher.local_config` из публичной сборки и проверяет PYZ после сборки.
 4. Запустить: `C:\Python310\python.exe C:\mt35e_work\build\build_portable.py`.
 5. Результат: `C:\mt35e_work\build\MT35E-Flasher-Windows-Portable.zip`.
 
@@ -29,14 +30,17 @@ SHA-256 zip: `b611db229361c7f7191de12cefef45051e0fd5891db49c50679e48e7a60b670e`
 
 **Исходники и тесты (32-bit Python 3.10.11):**
 - `C:\Python310\python.exe -m unittest discover -s tests -v` →
-  `Ran 220 tests in 126.396s — OK (skipped=3)`.
+  `Ran 242 tests in 143.246s — OK (skipped=3)`.
 - 3 пропуска — тесты POSIX-заглушки J2534 (`test_j2534_stub`/`test_j2534_select` собирают `.so`);
-  все 10 Tk-сценариев GUI прошли.
+  все 11 Tk-сценариев GUI прошли.
 - `tests/test_power.py`: `test_real_windows_setthreadexecutionstate` — **ok** (реальный вызов
   `ctypes.windll.kernel32.SetThreadExecutionState` на 32-битном Python; остальные тесты — с моками).
-- На macOS: `Ran 220 tests — OK (skipped=1)` (пропущен только тест Windows API).
+- На macOS: `Ran 242 tests — OK (skipped=1)` (пропущен только тест Windows API).
 
 **Чистая папка `C:\mt35e_clean_test_new\MT35E-Flasher-Windows` (из zip, без Python в PATH):**
+- **Проверка PYZ:** `mt35e_flasher.local_config` отсутствует в GUI/CLI exe (build_portable.py
+  выполнил `--exclude-module mt35e_flasher.local_config` и автоматическую проверку PYZ; реальный
+  shopcode в публичный zip больше не встраивается).
 - `SHA256SUMS.txt`: 1974 файла, расхождений 0.
 - `CLI\MT35E-CLI.exe checksum FILES\x0900001_e2_egr_off_fan108_105_480k.bin` — КС `36F3`,
   `31 02 = F401`, маркер `0xDC`, статус OK.
@@ -51,6 +55,6 @@ SHA-256 zip: `b611db229361c7f7191de12cefef45051e0fd5891db49c50679e48e7a60b670e`
   errors="replace")`), пересобрано и перепроверено; тест `test_configure_stdio_sets_utf8_and_replace_errors`.
 
 **Развёрнуто:** `C:\MT35E-Flasher-Windows\` обновлён из новой сборки (старая папка сохранена как
-`C:\mt35e_work\MT35E-Flasher-Windows_prev_20270101c`, локальные `FLASH_PLAN.txt` и
+`C:\mt35e_work\MT35E-Flasher-Windows_prev_20270102`, локальные `FLASH_PLAN.txt` и
 `SESSION_STATE_LOCAL.txt` восстановлены). Python/PyInstaller на «чистой» машине не требуется;
 драйвер CHIPSOFT J2534 (или COM-порт) ставится отдельно.

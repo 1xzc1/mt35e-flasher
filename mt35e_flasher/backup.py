@@ -16,12 +16,14 @@ from .firmware import FirmwareImage
 from .gui_logic import MT35E_STOCK_SHA256
 from .kwp import KwpClient, format_hex
 from .mt35e import (
+    MT35E_PROG_SIZE,
     FlashError,
     IdentificationResult,
     decode_ident_value,
     identify_ecu,
     mt35e_image_checksum,
     mt35e_read_flash,
+    mt35e_verify_calibration_checksum,
 )
 
 ProgressFn = Callable[[int, int], None]
@@ -100,6 +102,50 @@ def check_backup_target(
             "другую папку (--live-backup-dir / backups)"
         )
     return BackupTargetCheck(path=path, free_bytes=free, min_free_bytes=min_free_bytes)
+
+
+@dataclass(frozen=True)
+class ExistingBackupCheck:
+    """Result of validating a user-selected existing backup file."""
+
+    path: Path
+    size: int
+    sha256: str
+    sum16: int
+    is_stock: bool
+
+    def line(self) -> str:
+        kind = "стоковый SPS" if self.is_stock else "модифицированный"
+        return (
+            f"{self.path.name}: {self.size} байт, SHA-256 {self.sha256[:16]}…, "
+            f"sum16 {self.sum16:04X}, КС OK, {kind}"
+        )
+
+
+def validate_existing_backup(path: str | Path) -> ExistingBackupCheck:
+    """Validate a user-selected existing backup before skipping the live read."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FlashError(f"файл существующего бэкапа не найден: {p}")
+    data = p.read_bytes()
+    if len(data) != MT35E_PROG_SIZE:
+        raise FlashError(
+            f"существующий бэкап {p}: размер {len(data)} байт, нужен ровно "
+            f"{MT35E_PROG_SIZE} (480 КиБ)"
+        )
+    if not mt35e_verify_calibration_checksum(data):
+        raise FlashError(
+            f"существующий бэкап {p}: внутренняя КС/маркер (0xDC) неверны — "
+            "это не валидный образ MT35E 2.1"
+        )
+    sha = hashlib.sha256(data).hexdigest()
+    return ExistingBackupCheck(
+        path=p,
+        size=len(data),
+        sha256=sha,
+        sum16=mt35e_image_checksum(data),
+        is_stock=sha == MT35E_STOCK_SHA256,
+    )
 
 
 @dataclass(frozen=True)
@@ -217,75 +263,89 @@ def make_live_backup(
     ts_safe = _safe_token(ts) or "now"
 
     ident = identify_ecu(client, ids=tuple(ident_ids))
-    safe_vin = _safe_token(ident.vin) or "ECU"
-    backup_path = _unique_path(out_dir_p / f"{safe_vin}_{ts_safe}.bin")
-
-    data = mt35e_read_flash(
-        client,
-        reset=False,
-        progress=progress,
-        block_timeout_ms=read_block_timeout_ms,
-    )
-    img = FirmwareImage(data=data)
-    saved = img.write_atomic(backup_path)
-    sha256 = img.sha256
-    sum16 = mt35e_image_checksum(data)
-    is_stock = sha256 == MT35E_STOCK_SHA256
-
-    payload = build_identifiers_payload(
-        ident,
-        backup_path=saved,
-        sha256=sha256,
-        sum16=sum16,
-        size=len(data),
-        is_stock=is_stock,
-        adapter=adapter_label,
-        voltage_mv=voltage_mv,
-    )
-    ident_json_path = saved.with_name(saved.stem + "_ident.json")
-    _write_json(ident_json_path, payload)
-    log_ident_json_path: Path | None = None
-    if log_path is not None:
-        lp = Path(log_path).expanduser()
-        log_ident_json_path = lp.with_name(lp.stem + "_ident.json")
-        _write_json(log_ident_json_path, payload)
-
-    # Return the ECU to a clean state for the programming sequence.  The
-    # backup is already safely on disk if this fails.  Clearing the adapter RX
-    # buffer before fast init and after a short settle pause guarantees that no
-    # stale bytes from the 10–13 minute read remain when 10 85 starts.
+    old_auto_recover = client.auto_recover
+    client.auto_recover = False
     try:
-        resp = client.request(b"\x11\x01", timeout_ms=5000)
-        if not resp or resp[0] != 0x51:
-            raise FlashError(f"11 01: неожиданный ответ {format_hex(resp)}")
-        if reset_delay_s > 0:
-            time.sleep(reset_delay_s)
-        client.clear_buffers()
-        client.start_communication("fast", timeout_ms=6000)
-        if settle_delay_s > 0:
-            time.sleep(settle_delay_s)
-        client.clear_buffers()
-    except Exception as exc:  # noqa: BLE001
-        raise FlashError(
-            f"живой бэкап сохранён ({saved}), но не удалось перезапустить сессию ЭБУ: {exc}"
-        ) from exc
-    if step is not None:
-        step(
-            f"Переинициализация после бэкапа (11 01 → fast init → пауза "
-            f"{settle_delay_s:.1f} с) — выполнено"
-        )
+        safe_vin = _safe_token(ident.vin) or "ECU"
+        backup_path = _unique_path(out_dir_p / f"{safe_vin}_{ts_safe}.bin")
 
-    return LiveBackupResult(
-        backup_path=saved,
-        ident_json_path=ident_json_path,
-        log_ident_json_path=log_ident_json_path,
-        vin=ident.vin,
-        shopcode=ident.shopcode,
-        programming_date=ident.programming_date,
-        sha256=sha256,
-        sum16=sum16,
-        size=len(data),
-        is_stock=is_stock,
-        elapsed_s=time.monotonic() - started,
-        ident=ident,
-    )
+        data = mt35e_read_flash(
+            client,
+            reset=False,
+            progress=progress,
+            block_timeout_ms=read_block_timeout_ms,
+        )
+        img = FirmwareImage(data=data)
+        saved = img.write_atomic(backup_path)
+        if saved.read_bytes() != data:
+            raise FlashError(f"записанный живой бэкап {saved} не совпадает с прочитанными данными")
+        sha256 = img.sha256
+        sum16 = mt35e_image_checksum(data)
+        is_stock = sha256 == MT35E_STOCK_SHA256
+
+        payload = build_identifiers_payload(
+            ident,
+            backup_path=saved,
+            sha256=sha256,
+            sum16=sum16,
+            size=len(data),
+            is_stock=is_stock,
+            adapter=adapter_label,
+            voltage_mv=voltage_mv,
+        )
+        ident_json_path = saved.with_name(saved.stem + "_ident.json")
+        _write_json(ident_json_path, payload)
+        log_ident_json_path: Path | None = None
+        if log_path is not None:
+            lp = Path(log_path).expanduser()
+            log_ident_json_path = lp.with_name(lp.stem + "_ident.json")
+            _write_json(log_ident_json_path, payload)
+
+        # Return the ECU to a clean state for the programming sequence.  The
+        # backup is already safely on disk if this fails.  SPS/program address
+        # all 11 01/81 frames in long format, so keep long_format=True here as
+        # well.  Clearing the adapter RX buffer before fast init and after a
+        # short settle pause guarantees that no stale bytes from the 10-13
+        # minute read remain when 10 85 starts.
+        old_long = client.long_format
+        client.long_format = True
+        try:
+            try:
+                resp = client.request(b"\x11\x01", timeout_ms=5000)
+                if not resp or resp[0] != 0x51:
+                    raise FlashError(f"11 01: неожиданный ответ {format_hex(resp)}")
+                if reset_delay_s > 0:
+                    time.sleep(reset_delay_s)
+                client.clear_buffers()
+                client.start_communication("fast", timeout_ms=6000)
+                if settle_delay_s > 0:
+                    time.sleep(settle_delay_s)
+                client.clear_buffers()
+            except Exception as exc:  # noqa: BLE001
+                raise FlashError(
+                    f"живой бэкап сохранён ({saved}), но не удалось перезапустить сессию ЭБУ: {exc}"
+                ) from exc
+        finally:
+            client.long_format = old_long
+        if step is not None:
+            step(
+                f"Переинициализация после бэкапа (11 01 → fast init → пауза "
+                f"{settle_delay_s:.1f} с) — выполнено"
+            )
+
+        return LiveBackupResult(
+            backup_path=saved,
+            ident_json_path=ident_json_path,
+            log_ident_json_path=log_ident_json_path,
+            vin=ident.vin,
+            shopcode=ident.shopcode,
+            programming_date=ident.programming_date,
+            sha256=sha256,
+            sum16=sum16,
+            size=len(data),
+            is_stock=is_stock,
+            elapsed_s=time.monotonic() - started,
+            ident=ident,
+        )
+    finally:
+        client.auto_recover = old_auto_recover

@@ -244,7 +244,7 @@ def identify_ecu(
     result = IdentificationResult()
     for idx, ident in enumerate(id_list):
         try:
-            value = client.read_identification(ident)
+            value = client.read_identification(ident, timeout_ms=timeout_ms)
             result.values[ident] = value
             if progress:
                 progress(idx + 1, len(id_list), value)
@@ -260,12 +260,16 @@ def identify_ecu(
     return result
 
 
-def read_dtc_auto(client: KwpClient) -> tuple[list[Dtc], tuple[int, int]]:
+def read_dtc_auto(
+    client: KwpClient, *, timeout_ms: int | None = None
+) -> tuple[list[Dtc], tuple[int, int]]:
     """Try a few common variants of ReadDTCByStatus; return (dtcs, variant)."""
     last: Exception | None = None
     for status, group in DTC_READ_VARIANTS:
         try:
-            return client.read_dtc_by_status(status=status, group=group), (status, group)
+            return client.read_dtc_by_status(
+                status=status, group=group, timeout_ms=timeout_ms
+            ), (status, group)
         except NegativeResponseError as exc:
             last = exc
         except KwpProtocolError as exc:
@@ -553,10 +557,17 @@ def mt35e_read_flash(
         raise FlashError(f"размер блока должен быть 1..{MT35E_PROG_BLOCK_SIZE}, получено {block_size}")
     retries = max(0, int(retries))
     old_long = client.long_format
+    old_auto_recover = client.auto_recover
     client.long_format = True
+    # Allow a safe re-open only for the very first 10 85 (idle S2 expiry).
+    # Once the programming session is open, a silent fast init would lose the
+    # security state and break the remaining 1967 blocks; per-block timeouts
+    # are retried in-place below.
+    client.auto_recover = True
     try:
         resp = client.request(b"\x10\x85", timeout_ms=timeout_ms)
         _check_session_response(resp, 0x85, "StartDiagnosticSession 10 85")
+        client.auto_recover = False
         _prog_step(step, "Сессия 10 85 — выполнено")
 
         resp = client.request(b"\x27\x01", timeout_ms=timeout_ms)
@@ -616,6 +627,7 @@ def mt35e_read_flash(
         return bytes(data)
     finally:
         client.long_format = old_long
+        client.auto_recover = old_auto_recover
 
 
 @dataclass
@@ -651,6 +663,7 @@ def mt35e_program_flash(
     block_timeout_ms: int = 5000,
     reset_delay_s: float = 0.8,
     init_timeout_ms: int = 6000,
+    voltage_check: Callable[[], object] | None = None,
 ) -> MT35EProgrammingResult:
     """Flash a 491 520-byte MT35E 2.1 image using the sequence captured from SPS.
 
@@ -750,7 +763,12 @@ def mt35e_program_flash(
             raise KwpProtocolError(f"83 03: неожиданный ответ {format_hex(resp)}", resp)
         _prog_step(step, "Тайминги 83 03 — выполнено")
 
-        # 5. Routine 31 01 (erase).
+        # 5. Last-moment supply check immediately before erase (after backup,
+        # 11 01/fast init and any 10–13 minute pause).
+        if voltage_check is not None:
+            voltage_check()
+            _prog_step(step, "Проверка напряжения перед 31 01 — выполнено")
+        # Routine 31 01 (erase).
         client.start_routine_by_local_id(0x01, timeout_ms=step_timeout_ms)
         _prog_step(step, "Рутина 31 01 (стирание) — выполнено")
 

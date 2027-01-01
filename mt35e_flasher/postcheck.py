@@ -210,7 +210,7 @@ def run_post_program_check(
     variant: tuple[int, int] | None = None
     dtc_error: str | None = None
     try:
-        dtc_list, variant = read_dtc_auto(client)
+        dtc_list, variant = read_dtc_auto(client, timeout_ms=timeout_ms)
         dtcs = tuple(dtc_list)
         if step is not None:
             step(f"Пост-проверка: DTC прочитаны ({len(dtcs)}) — выполнено")

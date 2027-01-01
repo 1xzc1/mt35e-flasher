@@ -1,6 +1,6 @@
 # MT35E Flasher — предложения по улучшению GUI
 
-Дата: 31.12.2026. **Статус: этап 1 реализован** (см. §9), **этап 2 (мастер прошивки) реализован** (см. §10), этап 3 запланирован. Документ
+Дата: 31.12.2026. **Статус: этапы 1–3 и P0/P1/P2/§16–18 реализованы** (см. §9–18). Документ
 описывает исходное состояние Tkinter-GUI (`mt35e_flasher/gui.py`), проблемы и приоритизированный
 план улучшений. Руководство пользователя — [USER_GUIDE.md](USER_GUIDE.md), технический журнал —
 `../SESSION_STATE.md`.
@@ -383,7 +383,7 @@
   `fix_image_checksum_file` (bad checksum, gzip `.bin1`, wrong size/marker), `detect_local_shopcode`
   (env/`shopcode.txt`/SPS VIT2/`FLASH_PLAN`, приоритеты, игнорирование `T000000000`); Tk-сценарии
   `wizard` (полный `program --sim` через GUI) и `openfix` (автопроверка при выборе файла, предложение
-  пересчитать КС, авто-подстановка shopcode из локального источника). Всего **220/220 теста OK** на macOS.
+  пересчитать КС, авто-подстановка shopcode из локального источника). Всего **242/242 теста OK** на macOS.
 - **Что не проверено**: реальная запись через мастер на автомобиле (ожидает команды пользователя);
   на Windows-пакете требуется пересборка с новым GUI (см. SESSION_STATE.md).
 
@@ -418,7 +418,7 @@
   байт-в-байт, восстановление стока из комбо, смешанные состояния, свои пороги и валидация,
   gzip/битая КС, сохранение и отмена); Tk-сценарий `editor` в `tests/gui_tk_scenarios.py`
   (открытие комбо → проверка EGR ВЫКЛ / E2 ВКЛ / 108/105 → переключения → свои пороги →
-  сохранение → сброс → открытие стока). Всего **220/220 тестов OK**.
+  сохранение → сброс → открытие стока). Всего **242/242 тестов OK**.
 - **Скриншоты**: `docs/screenshots/editor_combo.png`, `editor_stock.png`, `editor_custom.png`
   (сняты с реального Tk-окна, 2x Retina).
 
@@ -433,7 +433,7 @@
   открытое окно.
 - Ссылка и текст вынесены в `donation.py`; переопределение — `MT35E_DONATION_URL` или
   `DONATION_URL` в локальном `local_config.py`. При запуске строка поддержки пишется в журнал.
-- Тесты: `tests/test_donation.py` (2) + Tk-сценарий `donate`; всего **220/220 тестов OK**.
+- Тесты: `tests/test_donation.py` (2) + Tk-сценарий `donate`; всего **242/242 тестов OK**.
 - Скриншот: `docs/screenshots/donation.png`. Раздел «Поддержать автора» добавлен в README и
   USER_GUIDE.
 
@@ -460,7 +460,7 @@
   pre-flight GUI. На реальном авто проверен только CHIPSOFT.
 - Тесты: `tests/test_j2534_select.py` (6: выбор пути/CHIPSOFT/единственной DLL/нескольких/нет DLL,
   отказ не-J2534 библиотеки) + Tk-сценарий `j2534` (список и выбор DLL); всего
-  **220/220 тестов OK** на macOS.
+  **242/242 тестов OK** на macOS.
 
 ---
 
@@ -475,7 +475,7 @@
   ES_SYSTEM_REQUIRED)` с восстановлением) оборачивает `program`, `read-mt35e` и GUI-мастер.
 - **GUI-мастер:** перед записью показывает прогресс живого бэкапа в шаге 5, пишет бэкап в
   `backups/` и JSON идентификаторов; при сбое бэкапа прошивка не запускается.
-- **Тесты:** `tests/test_backup.py` (2) + `tests/test_power.py` (3) + Tk-сценарий `backup_gui` (живой бэкап и JSON в GUI-мастере); всего **220/220 теста OK**.
+- **Тесты:** `tests/test_backup.py` (2) + `tests/test_power.py` (3) + Tk-сценарий `backup_gui` (живой бэкап и JSON в GUI-мастере); всего **242/242 теста OK**.
 - `backups/` и `*_ident.json` добавлены в `.gitignore` (локальные VIN/Shopcode не публикуются).
 
 ---
@@ -507,7 +507,7 @@
   с ECT и временем. Сброс адаптаций (`31 xx`) не добавлялся: подтверждённой рутины нет.
 - **Тесты:** `tests/test_compat.py` (6), Tk-сценарий `mt35e_read` (чтение 491 520 байт в GUI),
   расширения `test_editor` (2 теста отчёта), `test_live` (`FanDetectorTests`, 4), сценарии
-  `live` (детектор) и `editor` (файл отчёта), `wizard` (строка совместимости); всего **220/220 OK**
+  `live` (детектор) и `editor` (файл отчёта), `wizard` (строка совместимости); всего **242/242 OK**
   на macOS.
 
 ---
@@ -538,7 +538,7 @@
   двухколоночные ступени, JSON-профили; на `editor_custom` виден выбранный «Термостат 92 °C»).
 - **Тесты:** `test_editor.py` +3 (JSON-профили: round-trip/замена/удаление, валидация/ошибки,
   путь по умолчанию/env), Tk-сценарии `real`/`sim` (баннер, заголовок, стиль кнопки) и `editor`
-  (сохранение → загрузка → удаление профиля в локальном JSON); всего **220/220 OK** на macOS.
+  (сохранение → загрузка → удаление профиля в локальном JSON); всего **242/242 OK** на macOS.
 
 ---
 
@@ -567,4 +567,50 @@
 - **Тесты:** `tests/test_postcheck.py` (6: sim-проверка после program, DTC, неверные ожидания,
   ошибка DTC/связи, CLI `--post-check`), `tests/test_backup.py` (+2: проверка места/прав/битого
   пути, шаги переинициализации), `test_gui_logic` (elapsed в строке прогресса), Tk-сценарий
-  `wizard` (кнопка пост-проверки после записи); всего **220/220 OK** на macOS.
+  `wizard` (кнопка пост-проверки после записи); всего **242/242 OK** на macOS.
+
+---
+
+## 18. Аудит-исправления: секрет в сборке, питание, keepalive, восстановление, портативные пути (выполнено)
+
+- **Публичная Windows-сборка без `local_config`:** `packaging/windows/build_portable.py` добавляет
+  `--exclude-module mt35e_flasher.local_config` в оба вызова PyInstaller и после сборки проверяет
+  PYZ GUI/CLI (`verify_no_local_config()`): модуль `mt35e_flasher.local_config` с реальным
+  shopcode в публичный zip больше не попадает. Zip пересобран, SHA-256 обновлён в README/README_BUILD.
+- **Питание:** `session.ensure_flash_voltage()` — `mv <= 0` всегда блокирует запись, порог 10.5 В
+  (`--allow-low-voltage` снимает только измеренное низкое значение). Повторная проверка после
+  живого бэкапа и непосредственно перед `31 01` (callback `voltage_check` в `mt35e_program_flash`):
+  в GUI/CLI/`test_session`.
+- **TesterPresent и auto-recover:** `EcuSession.keepalive_suspended()` приостанавливает фоновый `3E`
+  на время чтения FLASH, живого бэкапа и прошивки (GUI и CLI); `mt35e_read_flash` отключает
+  `auto_recover` после успешного `10 85` и восстанавливает в `finally`; `make_live_backup` также
+  выключает `auto_recover` на время бэкапа и шлёт `11 01` в `long_format=True` (как подтверждённая
+  последовательность SPS).
+- **CLI-валидация до бэкапа:** `program` вызывает `validate_program_fields()` до подключения и
+  после `identify_ecu`; `T000000000` для real запрещён, ошибки VIN/Shopcode/даты не ждут 13-минутного
+  бэкапа. Ручное чтение GUI/CLI проверяет целевую папку/место до чтения (`check_backup_target`).
+- **Явное восстановление прерванной прошивки:** новый `recovery.py` (`find_recent_backup`,
+  `load_recovery_pair`): валидирует свежую (≤ 2 ч) пару `.bin` + `_ident.json` (491 520 Б,
+  внутренняя КС, SHA-256, токены `1A 80`). GUI-кнопка в шаге 4 и CLI `program --recover`
+  используют токены/VIN/Shopcode бэкапа при недоступном `1A 80` и пропускают живой бэкап; без
+  валидного бэкапа режим недоступен. Tk-сценарий `recovery_gui`.
+- **Портативные пути:** новый `app_paths.py` (`resolve_data_root`, `data_subdir`,
+  `default_backups_dir`): frozen-пакет → корень `MT35E-Flasher-Windows`, при отсутствии прав →
+  `%LOCALAPPDATA%\MT35E-Flasher`, override `MT35E_DATA_DIR`; GUI использует его для `backups/`,
+  `logs/`, `fan_profiles.json`, CLI — для каталога бэкапа по умолчанию.
+- **Пропуск живого бэкапа в GUI:** галочка в шаге 4 требует существующий файл ровно 491 520 Б с
+  валидной внутренней КС/маркером (`validate_existing_backup`), показывает SHA-256/sum16;
+  по умолчанию выключена, worker проверяет файл повторно. Лог операции прошивки дублируется в
+  `backups/<VIN>_<timestamp>_program.log`.
+- **Прочие исправления аудита:** `identify_ecu(timeout_ms)` пробрасывает таймаут в
+  `read_identification`/`read_dtc_by_status`/`read_dtc_auto`; `FirmwareImage.write_atomic` делает
+  `fsync` и удаляет `.part` при ошибке; `make_live_backup` перечитывает записанный файл и сверяет
+  байты; `FirmwareEditor.save_as` не оставляет редактор «грязным» при ошибке записи `_changes.txt`;
+  GUI-чтение FLASH можно отменить; вкладка «Проверки» прокручиваемая.
+- **CI/документация:** добавлен `.github/workflows/tests.yml` (ubuntu/macos/windows, Python 3.10,
+  `xvfb-run` для Linux); в README/USER_GUIDE обновлены устаревшие «этап 1», пример токенов
+  `Z16XEP/D06001/12249823 JY/FHWC` помечен как `x0900001`, добавлены новые модули и 242 теста.
+- **Тесты:** новые `test_session` (5), `test_app_paths` (5), `test_recovery` (4), дополнения
+  `test_keepalive` (+2), `test_backup` (+3), `test_mt35e_program` (+3), Tk-сценарий `recovery_gui`
+  и расширение `backup_gui` (skip live backup); macOS `Ran 242 tests — OK (skipped=1)`,
+  Windows 8.1 32-bit `Ran 242 tests — OK (skipped=3)`.

@@ -6,14 +6,15 @@ import logging
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 from . import constants as c
 from .chipsoft import ChipSoftDevice
 from .j2534 import J2534DllDevice, find_chipsoft_j2534_dll
 from .kwp import KwpClient, NoResponseError
-from .mt35e import MT35E_KLINE_BAUD, MT35E_SOURCE, MT35E_TARGET
+from .mt35e import MT35E_KLINE_BAUD, MT35E_SOURCE, MT35E_TARGET, FlashError
 from .sim import SimulatedMT35EEcu, VirtualChipSoftAdapter, simulated_port_with_ecu
 from .transport import SerialBytePort, TransportError, pick_port
 
@@ -39,8 +40,12 @@ class EcuSession:
     )
     _keepalive_thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
+    _keepalive_allowed: threading.Event = field(
+        default_factory=threading.Event, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
+        self._keepalive_allowed.set()
         if self.keepalive_interval_s and self.keepalive_interval_s > 0:
             self._keepalive_thread = threading.Thread(
                 target=self._keepalive_loop,
@@ -54,13 +59,13 @@ class EcuSession:
         interval = self.keepalive_interval_s
         client = self.client
         while not self._keepalive_stop.wait(interval):
-            if self._closed or not client.comm_active:
+            if self._closed or not client.comm_active or not self._keepalive_allowed.is_set():
                 continue
             lock = client.io_lock
             if not lock.acquire(blocking=False):
                 continue  # a request is in flight — it already keeps the session alive
             try:
-                if self._closed or not client.comm_active:
+                if self._closed or not client.comm_active or not self._keepalive_allowed.is_set():
                     continue
                 if client.idle_seconds < interval * 0.8:
                     continue
@@ -83,6 +88,21 @@ class EcuSession:
                 log.debug("TesterPresent (keepalive): ошибка %s", exc)
             finally:
                 lock.release()
+
+    def suspend_keepalive(self) -> None:
+        """Disable background TesterPresent (3E) for programming/backup/read."""
+        self._keepalive_allowed.clear()
+
+    def resume_keepalive(self) -> None:
+        self._keepalive_allowed.set()
+
+    @contextmanager
+    def keepalive_suspended(self) -> Iterator[None]:
+        self.suspend_keepalive()
+        try:
+            yield
+        finally:
+            self.resume_keepalive()
 
     def close(self) -> None:
         self._closed = True
@@ -181,6 +201,30 @@ def check_battery(device: ChipSoftDevice) -> tuple[int, str | None]:
     if mv > 15_000:
         return mv, f"высокое напряжение {mv / 1000:.2f} В — проверьте питание"
     return mv, None
+
+
+def ensure_flash_voltage(
+    device: Any,
+    *,
+    allow_low: bool = False,
+    min_mv: int = 10_500,
+) -> tuple[int, str | None]:
+    """Return (mv, warning) or raise FlashError if voltage is unsafe/unknown.
+
+    Unlike the older ``if mv and mv < 10500`` checks, an unmeasurable voltage
+    (``mv <= 0``) is always treated as a blocker: real flashing must not start
+    without a confirmed supply voltage.  ``allow_low`` only waives a measured
+    low value (CLI ``--allow-low-voltage``), never an unknown voltage.
+    """
+    mv, warn = check_battery(device)
+    if mv <= 0:
+        detail = f": {warn}" if warn else ""
+        raise FlashError(f"не удалось измерить напряжение{detail} — запись отменена")
+    if mv < min_mv and not allow_low:
+        raise FlashError(
+            f"напряжение {mv / 1000.0:.2f} В ниже {min_mv / 1000.0:.1f} В — запись отменена"
+        )
+    return mv, warn
 
 
 def open_native(

@@ -120,6 +120,44 @@ class S2AutoRecoveryTests(unittest.TestCase):
         finally:
             s.close()
 
+    def test_keepalive_suspended_blocks_tester_present(self):
+        ecu = SimulatedMT35EEcu()
+        s = open_sim(ecu=ecu, keepalive_interval_s=0.04)
+        try:
+            with s.keepalive_suspended():
+                before = ecu.requests_seen.count(b"\x3e")
+                time.sleep(0.25)
+                self.assertEqual(ecu.requests_seen.count(b"\x3e"), before)
+            # After resume the background TesterPresent works again.
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and ecu.requests_seen.count(b"\x3e") == before:
+                time.sleep(0.02)
+            self.assertGreater(ecu.requests_seen.count(b"\x3e"), before)
+        finally:
+            s.close()
+
+    def test_read_flash_disables_auto_recover_after_10_85(self):
+        from mt35e_flasher.mt35e import mt35e_read_flash
+
+        ecu = SimulatedMT35EEcu()
+        s = open_sim(ecu=ecu)
+        seen_flags: list[bool] = []
+
+        def step(message: str) -> None:
+            if message.startswith("Сессия 10 85"):
+                seen_flags.append(s.client.auto_recover)
+
+        try:
+            data = mt35e_read_flash(s.client, size=500, reset=False, step=step)
+            self.assertEqual(len(data), 500)
+            self.assertEqual(seen_flags, [False])  # disabled right after 10 85
+            self.assertTrue(s.client.auto_recover)  # restored afterwards
+            # With auto_recover disabled, a per-block timeout is retried in the
+            # same programming session instead of sending a new fast init.
+            self.assertFalse(s.client.long_format)
+        finally:
+            s.close()
+
 
 class ProgramRecoveryGuardTests(unittest.TestCase):
     def setUp(self):

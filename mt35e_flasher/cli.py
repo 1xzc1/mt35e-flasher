@@ -71,12 +71,15 @@ from .mt35e import (
     write_flash_download,
     write_flash_wma,
 )
+from .app_paths import default_backups_dir
 from .backup import check_backup_target, make_live_backup
 from .compat import check_software_compat
+from .gui_logic import validate_program_fields
 from .j2534 import discover_j2534_dlls
 from .postcheck import run_post_program_check
+from .recovery import RecoveryBackup, find_recent_backup, load_recovery_pair
 from .power import keep_awake
-from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
+from .session import EcuSession, check_battery, ensure_flash_voltage, open_j2534, open_native, open_sim, resolve_transport
 from .transport import AdapterError, TransportError, discover_ports
 
 log = logging.getLogger("mt35e.cli")
@@ -819,11 +822,19 @@ def cmd_read_mt35e(args: argparse.Namespace) -> int:
     import zlib
 
     out = Path(args.output).expanduser()
+    if out.exists() and out.is_dir():
+        print(f"Ошибка: {out} — это папка, укажите имя файла .bin.", file=sys.stderr)
+        return 2
     if out.exists() and not args.overwrite:
         print(f"Ошибка: файл {out} уже существует (используйте --overwrite или другое имя).", file=sys.stderr)
         return 2
     if args.block_size < 1 or args.block_size > MT35E_PROG_BLOCK_SIZE:
         print(f"Ошибка: --block-size должен быть 1..{MT35E_PROG_BLOCK_SIZE}.", file=sys.stderr)
+        return 2
+    try:
+        check_backup_target(out.parent)
+    except FlashError as exc:
+        print(f"Ошибка: запись дампа невозможна: {exc}", file=sys.stderr)
         return 2
 
     def step(message: str) -> None:
@@ -831,6 +842,7 @@ def cmd_read_mt35e(args: argparse.Namespace) -> int:
 
     with keep_awake():
         with connected(args) as s:
+            s.suspend_keepalive()
             mv, warn = check_battery(s.device)
             if mv:
                 print(f"Питание : {mv / 1000.0:.2f} В" + (f" ({warn})" if warn else ""))
@@ -963,6 +975,17 @@ def cmd_program(args: argparse.Namespace) -> int:
     print(f"Адрес    : 0xA08000..0xA7FFFF, блок 250 байт, блоков {MT35E_PROG_BLOCKS}")
     print(f"Контрольная сумма образа (sum16): {checksum:04X}")
     real = not args.sim
+    recovery: RecoveryBackup | None = None
+    vin_write = args.vin
+    shopcode_write = args.shopcode
+    backup_dir = (
+        Path(args.live_backup_dir).expanduser()
+        if getattr(args, "live_backup_dir", None)
+        else default_backups_dir()
+    )
+    if args.recover and not real:
+        print("Ошибка: --recover доступен только для реального ЭБУ.", file=sys.stderr)
+        return 2
     if real:
         if not args.allow_real_write:
             print(
@@ -973,6 +996,23 @@ def cmd_program(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.recover:
+            recovery = find_recent_backup(backup_dir)
+            if recovery is None:
+                print(
+                    f"Ошибка: режим восстановления: в {backup_dir} не найдено валидной пары "
+                    "<...>.bin + <...>_ident.json за последние 2 часа.",
+                    file=sys.stderr,
+                )
+                return 2
+            print("[OK] Режим восстановления: найден проверенный бэкап — выполнено")
+            for line in recovery.lines():
+                print("  " + line)
+            if not args.vin:
+                vin_write = recovery.vin
+            if args.shopcode == MT35E_DEFAULT_SHOPCODE.decode("ascii") and recovery.shopcode:
+                shopcode_write = recovery.shopcode
+                print(f"[OK] Shopcode для восстановления взят из бэкапа: {shopcode_write}")
         if not args.yes:
             try:
                 answer = input("Введите PROGRAM (заглавными), чтобы начать запись: ").strip()
@@ -982,49 +1022,114 @@ def cmd_program(args: argparse.Namespace) -> int:
                 print("Отменено пользователем.")
                 return 2
 
+    # Validate VIN/shopcode/date BEFORE connecting and the 10-13 minute live
+    # backup.  GUI forbids T000000000 on a real ECU; CLI must do the same.
+    pre_errors, pre_warnings = validate_program_fields(
+        vin_write or ("X" * 17), shopcode_write, args.prog_date or "", real=real
+    )
+    if pre_errors:
+        print("Ошибка: некорректные данные для записи:", file=sys.stderr)
+        for err in pre_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+    for warning in pre_warnings:
+        print(f"WARNING: {warning}")
+
     def step(message: str) -> None:
         print(f"[OK] {message}", flush=True)
 
     with keep_awake():
         with connected(args) as s:
+            s.suspend_keepalive()
+            voltage_check = None
             if real:
-                ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x90))
+                ident = None
+                try:
+                    ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x90))
+                except Exception as exc:  # noqa: BLE001
+                    if recovery is None:
+                        raise
+                    print(
+                        "WARNING: режим восстановления: 1A 80/90 не прочитаны "
+                        f"({exc}); используются токены бэкапа"
+                    )
+                if ident is None:
+                    ident = IdentificationResult()
                 _print_ident(ident)
-                if not ident.looks_like_mt35e and not args.force_ecu:
-                    print(
-                        "Ошибка: ЭБУ не опознан как MT35E/Delphi (добавьте --force-ecu, если уверены).",
-                        file=sys.stderr,
-                    )
+                resolved_vin = vin_write or ident.vin or ""
+                field_errors, field_warnings = validate_program_fields(
+                    resolved_vin, shopcode_write, args.prog_date or "", real=True
+                )
+                if field_errors:
+                    print("Ошибка: некорректные данные для записи:", file=sys.stderr)
+                    for err in field_errors:
+                        print(f"  - {err}", file=sys.stderr)
                     return 2
-                compat = check_software_compat(img.data, ident.values.get(0x80, b""))
-                if compat.ok:
-                    print(f"[OK] {compat.lines()[0].lstrip('✓ ')}")
-                elif not args.force_compat:
-                    print(
-                        "Ошибка: проверка совместимости ПО не пройдена:\n"
-                        + "\n".join(compat.lines())
-                        + "\nЗапись отменена. Если уверены — добавьте --force-compat.",
-                        file=sys.stderr,
-                    )
-                    return 2
+                for warning in field_warnings:
+                    print(f"WARNING: {warning}")
+                if recovery is None:
+                    if not ident.looks_like_mt35e and not args.force_ecu:
+                        print(
+                            "Ошибка: ЭБУ не опознан как MT35E/Delphi (добавьте --force-ecu, если уверены).",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    compat = check_software_compat(img.data, ident.values.get(0x80, b""))
+                    if compat.ok:
+                        print(f"[OK] {compat.lines()[0].lstrip('✓ ')}")
+                    elif not args.force_compat:
+                        print(
+                            "Ошибка: проверка совместимости ПО не пройдена:\n"
+                            + "\n".join(compat.lines())
+                            + "\nЗапись отменена. Если уверены — добавьте --force-compat.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    else:
+                        print(
+                            "WARNING: --force-compat — совместимость ПО не подтверждена: " + compat.summary,
+                            file=sys.stderr,
+                        )
                 else:
-                    print(
-                        "WARNING: --force-compat — совместимость ПО не подтверждена: " + compat.summary,
-                        file=sys.stderr,
-                    )
-                mv, warn = check_battery(s.device)
+                    try:
+                        load_recovery_pair(
+                            recovery.backup_path, recovery.ident_json_path, max_age_hours=None
+                        )
+                    except ValueError as exc:
+                        print(f"Ошибка: режим восстановления: бэкап больше не валиден: {exc}", file=sys.stderr)
+                        return 2
+                    live_ok = False
+                    if ident.looks_like_mt35e:
+                        live_compat = check_software_compat(img.data, ident.values.get(0x80, b""))
+                        live_ok = live_compat.ok
+                    if live_ok:
+                        print("[OK] Режим восстановления: ЭБУ отвечает на 1A 80, токены совпадают")
+                    else:
+                        compat_b = check_software_compat(img.data, recovery.raw_ident_80)
+                        if not compat_b.ok:
+                            print(
+                                "Ошибка: режим восстановления: токены 1A 80 из бэкапа не совпадают "
+                                "с образом: " + compat_b.summary,
+                                file=sys.stderr,
+                            )
+                            return 2
+                        print(
+                            "[OK] Режим восстановления: 1A 80 недоступен/не совпадает; используются "
+                            f"токены/VIN/Shopcode из бэкапа {recovery.backup_path.name} — выполнено"
+                        )
+                mv, warn = ensure_flash_voltage(s.device, allow_low=args.allow_low_voltage)
                 if warn:
                     print(f"WARNING: {warn}")
-                if mv and mv < 10_500 and not args.allow_low_voltage:
-                    print(
-                        f"Ошибка: напряжение {mv / 1000:.2f} В ниже 10.5 В — запись отменена "
-                        "(--allow-low-voltage, чтобы проигнорировать).",
-                        file=sys.stderr,
-                    )
-                    return 2
+                voltage_check = lambda: ensure_flash_voltage(  # noqa: E731
+                    s.device, allow_low=args.allow_low_voltage
+                )
 
-                if not args.skip_live_backup:
-                    backup_dir = Path(args.live_backup_dir).expanduser()
+                if recovery is not None:
+                    print(
+                        "[OK] Режим восстановления: живой бэкап пропущен, используется проверенный "
+                        f"бэкап {recovery.backup_path.name} — выполнено"
+                    )
+                elif not args.skip_live_backup:
                     try:
                         check_backup_target(backup_dir)
                     except FlashError as exc:
@@ -1069,20 +1174,27 @@ def cmd_program(args: argparse.Namespace) -> int:
                         "перед стиранием пропущены (на свой страх и риск).",
                         file=sys.stderr,
                     )
+                # Repeated check immediately before programming/erase, after the
+                # 10-13 minute backup pause.
+                mv2, warn2 = ensure_flash_voltage(s.device, allow_low=args.allow_low_voltage)
+                if warn2:
+                    print(f"WARNING: {warn2}")
+                step(f"Повторная проверка питания перед стиранием: {mv2 / 1000.0:.2f} В")
 
             prog = ProgressPrinter("Запись MT35E") if not args.sim else None
             try:
                 result = mt35e_program_flash(
                     s.client,
                     img.data,
-                    vin=args.vin,
-                    shopcode=args.shopcode,
+                    vin=vin_write,
+                    shopcode=shopcode_write,
                     prog_date=args.prog_date,
                     progress=prog,
                     step=step,
                     block_timeout_ms=args.block_timeout_ms,
                     step_timeout_ms=args.step_timeout_ms,
                     reset_delay_s=0.0 if args.sim else args.reset_delay_ms / 1000.0,
+                    voltage_check=voltage_check,
                 )
             finally:
                 if prog is not None:
@@ -1311,8 +1423,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--block-timeout-ms", type=int, default=5000, help="таймаут блока 36, мс (5000)")
     p.add_argument("--step-timeout-ms", type=int, default=5000, help="таймаут шага, мс (5000)")
     p.add_argument("--reset-delay-ms", type=int, default=800, help="пауза после сброса 11 01, мс (800)")
-    p.add_argument("--live-backup-dir", default="backups",
-                   help="папка для живого бэкапа ЭБУ и JSON идентификаторов (по умолчанию backups)")
+    p.add_argument("--live-backup-dir", default=None,
+                   help="папка для живого бэкапа ЭБУ и JSON идентификаторов "
+                        "(по умолчанию backups рядом с приложением/в рабочей папке)")
     p.add_argument("--skip-live-backup", action="store_true",
                    help="не читать живой бэкап ЭБУ и идентификаторы перед стиранием (на свой страх и риск)")
     p.add_argument("--force-compat", action="store_true",
@@ -1324,6 +1437,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-ecu", action="store_true", help="писать, даже если ЭБУ не опознан как MT35E")
     p.add_argument("--post-check", action="store_true",
                    help="после записи выполнить быструю проверку 1A 80/90 + DTC (VIN/Shopcode/дата)")
+    p.add_argument("--recover", action="store_true",
+                   help="восстановление прерванной прошивки: явно использовать свежий живой бэкап "
+                        "из --live-backup-dir (2 ч) вместо живого чтения и 1A 80")
     p.set_defaults(func=cmd_program)
 
     p = sub.add_parser("terminal", help="интерактивный KWP2000-терминал")

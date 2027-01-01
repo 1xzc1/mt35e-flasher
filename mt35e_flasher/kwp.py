@@ -424,14 +424,23 @@ class KwpClient:
         return self.request(bytes([0x11, mode & 0xFF]))
 
     # -- identification / diagnostics -------------------------------------
-    def read_identification(self, ident: int) -> bytes:
-        resp = self.request(bytes([0x1A, ident & 0xFF]))
+    def read_identification(self, ident: int, *, timeout_ms: int | None = None) -> bytes:
+        resp = self.request(bytes([0x1A, ident & 0xFF]), timeout_ms=timeout_ms)
         if len(resp) < 2:
             raise KwpProtocolError("слишком короткий ответ ReadEcuIdentification", resp)
         return resp[2:]
 
-    def read_dtc_by_status(self, status: int = 0x02, group: int = 0xFF00) -> list[Dtc]:
-        resp = self.request(bytes([0x18, status & 0xFF, (group >> 8) & 0xFF, group & 0xFF]))
+    def read_dtc_by_status(
+        self,
+        status: int = 0x02,
+        group: int = 0xFF00,
+        *,
+        timeout_ms: int | None = None,
+    ) -> list[Dtc]:
+        resp = self.request(
+            bytes([0x18, status & 0xFF, (group >> 8) & 0xFF, group & 0xFF]),
+            timeout_ms=timeout_ms,
+        )
         if len(resp) < 2:
             raise KwpProtocolError("слишком короткий ответ ReadDTCByStatus", resp)
         count = resp[1]

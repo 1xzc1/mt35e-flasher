@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mt35e_flasher.backup import check_backup_target, make_live_backup
+from mt35e_flasher.backup import check_backup_target, make_live_backup, validate_existing_backup
 from mt35e_flasher.mt35e import MT35E_PROG_SIZE, FlashError
 from mt35e_flasher.session import open_sim
 from mt35e_flasher.sim import SimulatedMT35EEcu
@@ -116,6 +116,38 @@ class LiveBackupTests(unittest.TestCase):
             self.assertIn("живого бэкапа", str(cm.exception))
             # Nothing was read from the ECU: session communication state unchanged.
             self.assertTrue(self.session.client.comm_active)
+
+    def test_validate_existing_backup(self):
+        from mt35e_flasher.gui_logic import MT35E_STOCK_PATH
+
+        stock = Path(__file__).resolve().parents[1] / MT35E_STOCK_PATH
+        if not stock.exists():
+            self.skipTest("стоковый дамп отсутствует")
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "existing.bin"
+            good.write_bytes(stock.read_bytes())
+            check = validate_existing_backup(good)
+            self.assertEqual(check.size, 491520)
+            self.assertTrue(check.is_stock)
+            self.assertEqual(check.sum16, 0x133E)
+            self.assertIn("КС OK", check.line())
+
+            bad = Path(tmp) / "bad.bin"
+            data = bytearray(stock.read_bytes())
+            data[0x100] ^= 0xFF
+            bad.write_bytes(bytes(data))
+            with self.assertRaises(FlashError) as cm:
+                validate_existing_backup(bad)
+            self.assertIn("внутренняя КС", str(cm.exception))
+
+            short = Path(tmp) / "short.bin"
+            short.write_bytes(b"\x00" * 1024)
+            with self.assertRaises(FlashError) as cm:
+                validate_existing_backup(short)
+            self.assertIn("491520", str(cm.exception))
+
+            with self.assertRaises(FlashError):
+                validate_existing_backup(Path(tmp) / "missing.bin")
 
     def test_second_backup_same_timestamp_gets_unique_name(self):
         with tempfile.TemporaryDirectory() as tmp:

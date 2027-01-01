@@ -261,6 +261,38 @@ class MT35EProgramSimTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("ЗАБЛОКИРОВАНА", err)
 
+    def test_program_real_blocks_default_shopcode_before_connecting(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw = Path(d) / "image.bin"
+            fw.write_bytes(build_prog_image())
+            rc, _out, err = run_cli(
+                "program", str(fw), "--allow-real-write", "--yes"
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("Shopcode", err)
+        self.assertIn("T000000000", err)
+        self.assertNotIn("Ошибка связи", err)
+
+    def test_program_real_blocks_bad_date_before_connecting(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw = Path(d) / "image.bin"
+            fw.write_bytes(build_prog_image())
+            rc, _out, err = run_cli(
+                "program", str(fw), "--allow-real-write", "--yes",
+                "--shopcode", "T123456789", "--prog-date", "not-a-date",
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("Дата программирования", err)
+        self.assertNotIn("Ошибка связи", err)
+
+    def test_program_sim_rejects_recover_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw = Path(d) / "image.bin"
+            fw.write_bytes(build_prog_image())
+            rc, _out, err = run_cli("program", "--sim", str(fw), "--recover")
+        self.assertEqual(rc, 2)
+        self.assertIn("--recover", err)
+
 
 if __name__ == "__main__":
     unittest.main()

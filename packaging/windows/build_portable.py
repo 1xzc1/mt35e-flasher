@@ -58,11 +58,44 @@ def build(name: str, entry: str, windowed: bool) -> None:
         "serial.tools.list_ports",
         "--exclude-module",
         "pytest",
+        # Local build-time shopcode/donation override must never be embedded
+        # into the public portable package.
+        "--exclude-module",
+        "mt35e_flasher.local_config",
     ]
     if windowed:
         args.append("--windowed")
     args.append(entry)
     run(args)
+
+
+def verify_no_local_config() -> None:
+    """Fail the build if the private local_config module got into GUI/CLI PYZ."""
+    from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
+
+    for rel in ("GUI/MT35E-Flasher.exe", "CLI/MT35E-CLI.exe"):
+        path = os.path.join(OUT, rel)
+        arch = CArchiveReader(path)
+        pyz_names = [n for n in arch.toc if n.endswith(".pyz") or "PYZ" in n]
+        forbidden: list[str] = []
+        for name in pyz_names:
+            data = arch.extract(name)
+            tmp = os.path.join(BUILD, "_verify_pyz.pyz")
+            with open(tmp, "wb") as f:
+                f.write(data)
+            try:
+                z = ZlibArchiveReader(tmp)
+                forbidden.extend(m for m in z.toc if "local_config" in m.lower())
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        if forbidden:
+            raise SystemExit(
+                f"[!] forbidden local_config module in {rel}: {sorted(set(forbidden))}"
+            )
+    print("[OK] PYZ check: mt35e_flasher.local_config отсутствует в GUI/CLI")
 
 
 def main() -> None:
@@ -97,6 +130,8 @@ def main() -> None:
     for fn, txt in bats.items():
         with open(os.path.join(OUT, fn), "w", encoding="ascii", newline="") as f:
             f.write(txt)
+
+    verify_no_local_config()
 
     lines: list[str] = []
     for dp, _, fs in os.walk(OUT):

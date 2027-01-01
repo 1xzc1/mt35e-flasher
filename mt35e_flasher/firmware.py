@@ -132,12 +132,22 @@ class FirmwareImage:
         return target
 
     def write_atomic(self, path: str | os.PathLike[str]) -> Path:
-        """Write to a temporary file first and replace target atomically."""
+        """Write to a temporary file, fsync it and replace target atomically."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".part")
-        tmp.write_bytes(self.data)
-        os.replace(tmp, target)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(self.data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         return target
 
     def compare(self, other: "FirmwareImage | bytes") -> list[tuple[int, int, int, int]]:
