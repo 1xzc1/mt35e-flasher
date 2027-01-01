@@ -82,7 +82,7 @@
 ```bash
 cd mt35e-flasher
 python -m pip install pyserial          # нужно только для реального адаптера в нативном USB-режиме
-python -m unittest discover -s tests    # 175 теста, железо не требуется
+python -m unittest discover -s tests    # 178 теста, железо не требуется
 ```
 
 Запуск из каталога проекта:
@@ -495,7 +495,7 @@ checksum ISO 14230. `KwpClient` игнорирует loopback-эхо (`RX_TX_MSG
 python -m unittest discover -s tests -v
 ```
 
-* 175 теста (macOS: 175/175 OK, включая Live данные; на Windows ранее 94/94 + `test_mt35e_read` 9/9 OK; новые тесты КС и Live данных на Windows ещё не прогонялись): протокол CHIPSOFT (кадры, статусы, фильтры, fast/five-baud, loopback, прошивка),
+* 178 теста (macOS: 178/178 OK, включая Live данные; на Windows ранее 94/94 + `test_mt35e_read` 9/9 OK; новые тесты КС и Live данных на Windows ещё не прогонялись): протокол CHIPSOFT (кадры, статусы, фильтры, fast/five-baud, loopback, прошивка),
   KWP2000 (кодирование K-line, сервисы, NRC, загрузка/выгрузка, нестандартный maxBlock),
   FLASH-пайплайн на симуляторе (чтение, отмена, запись download/wma, pre/post-шаги, ошибки),
   прошивки (.bin/.hex, сравнение, бэкапы), CLI (все команды на `--sim`, защита записи),
@@ -505,7 +505,7 @@ python -m unittest discover -s tests -v
   и Tk-сценарии в отдельных процессах (вкладка MT35E, unlock, pre-flight, изоляция эксперим.
   вкладки; без дисплея пропускаются), J2534 DLL-обёртка через C-заглушку (`cc`/`clang`/`gcc`,
   иначе тест пропускается).
-* Проверено: macOS — 175/175 OK (включая Live данные); Windows (32-bit Python 3.10.11) — ранее `Ran 94 tests — OK (skipped=2)`
+* Проверено: macOS — 178/178 OK (включая Live данные); Windows (32-bit Python 3.10.11) — ранее `Ran 94 tests — OK (skipped=2)`
   (пропущены только 2 теста J2534-заглушки, которой нужна POSIX `.so`; оба Tk-сценария прошли),
   затем `test_mt35e_read` 9/9 OK.
 * Реальный адаптер и ЭБУ в тестах не используются. Нативный протокол CHIPSOFT проверен по
@@ -520,6 +520,17 @@ python -m unittest discover -s tests -v
   адаптеров CHIPSOFT J2534 Lite/Mid/Pro.
 * SAE J2534-1 (PassThru API), ISO 14230-2/-3 (KWP2000), ISO 14229 (форматы ALFID/сервисов).
 * Справка CombiLoader по модулю Delphi MT35E (J2534): распиновка разъёма «K», версии K-line/CAN.
+
+## Поддержать автора
+
+Если вам понравилось — автору на кофе ☕
+
+Boosty: **https://boosty.to/bugaevegor**
+
+В GUI для этого есть кнопка **«☕ Автору на кофе»** в правом верхнем углу: открывает окно с текстом
+поддержки, кликабельной ссылкой, кнопками «Открыть Boosty» и «Скопировать ссылку». Ссылку можно
+переопределить переменной окружения `MT35E_DONATION_URL` (или `DONATION_URL` в локальном
+`local_config.py`). Скриншот: [`docs/screenshots/donation.png`](docs/screenshots/donation.png).
 
 ## Лицензия и отказ от ответственности
 

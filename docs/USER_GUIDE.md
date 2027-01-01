@@ -190,7 +190,7 @@ python -m mt35e_flasher program ФАЙЛ.bin --transport native --port COM3 \
 `python -m mt35e_flasher checksum FILE --fix -o FIXED.bin` — до отправки каких-либо K-line
 запросов. Это защищает ЭБУ от записи образа, который заведомо вызовет ошибку КС и limp mode.
 
-На реальном ЭБУ `program` пока **не запускался** — проверен на симуляторе и в тестах (175/175).
+На реальном ЭБУ `program` пока **не запускался** — проверен на симуляторе и в тестах (178/178).
 Чтение (`read-mt35e`) на реальном ЭБУ проверено 31.12.2026 (см. §7.8).
 
 ---
@@ -623,7 +623,7 @@ mt35e_flasher/
   gui_logic.py   GUI-независимая логика: ImageReport, pre-flight, terminal_guard, КС-фикс, авто-shopcode
   editor.py      мини-редактор MT35E 2.1: системы EGR/E2, пороги вентилятора, сохранение с пересчётом КС
   sim.py         виртуальный адаптер и демо-ЭБУ
-tests/           175 тестов (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
+tests/           178 тестов (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
 docs/            USER_GUIDE.md, CHECKSUM.md, GUI_IMPROVEMENTS.md, OBD_READ_RESEARCH.md, gui_flash.jpg
 incoming/        дампы, кэш SPS, логи (в .gitignore)
 ```
@@ -631,13 +631,13 @@ incoming/        дампы, кэш SPS, логи (в .gitignore)
 Запуск тестов:
 
 ```bash
-python -m unittest discover -s tests    # 175 теста, железо не требуется
+python -m unittest discover -s tests    # 178 теста, железо не требуется
 ```
 
 Tk-сценарии (`tests/test_gui_tk.py` → `tests/gui_tk_scenarios.py`) запускаются в отдельных
 процессах (по одному Tk-root на процесс) и автоматически пропускаются, если Tk/дисплей недоступен.
 
-Проверено: macOS — 175/175 OK (включая Live данные); Windows 32-bit Python 3.10.11 — ранее `Ran 94 tests — OK (skipped=2)`
+Проверено: macOS — 178/178 OK (включая Live данные); Windows 32-bit Python 3.10.11 — ранее `Ran 94 tests — OK (skipped=2)`
 (пропущены только 2 теста J2534-заглушки, которой нужна POSIX `.so`; оба Tk-сценария прошли),
 затем `test_mt35e_read` — 9/9 OK; новые тесты КС на Windows ещё не прогонялись.
 
@@ -656,6 +656,18 @@ Tk-сценарии (`tests/test_gui_tk.py` → `tests/gui_tk_scenarios.py`) з�
 - `mt35e_bcd_date(value)` — дата `YYYY-MM-DD` → 4 байта BCD.
 
 ---
+
+## Поддержать автора
+
+Если вам понравилось — автору на кофе ☕
+
+Boosty: **https://boosty.to/bugaevegor**
+
+В GUI в правом верхнем углу есть кнопка **«☕ Автору на кофе»**: открывает окно «Поддержать автора»
+с текстом, кликабельной ссылкой, кнопками «Открыть Boosty» (открывает браузер) и «Скопировать
+ссылку». Ссылка также пишется в журнал при запуске. Переопределение:
+`MT35E_DONATION_URL=https://...` или `DONATION_URL` в локальном `local_config.py`.
+Скриншот: [`docs/screenshots/donation.png`](screenshots/donation.png).
 
 ## 11. Частые проблемы
 

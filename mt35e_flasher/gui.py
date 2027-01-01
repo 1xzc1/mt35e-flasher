@@ -9,6 +9,7 @@ import queue
 import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Callable
 
@@ -42,6 +43,7 @@ from .editor import (
     default_edited_path,
     load_image_bytes,
 )
+from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
 from .kwp import format_hex
 from .live import (
     LIVE_CHANNELS,
@@ -321,6 +323,10 @@ class MT35EApp:
         self._editor_bg = "#f0f0f0"
         self._editor_locked_switches: list[ToggleSwitch] = []
         self._editor_spinboxes: list[ttk.Spinbox] = []
+        self._donation_window: tk.Toplevel | None = None
+        self._donation_link = ""
+        self._donation_link_label: tk.Label | None = None
+        self.donation_status_var = tk.StringVar(value="")
         self._image_report: ImageReport | None = None
         self._image_report_path = ""
         self._preflight_report: PreflightReport | None = None
@@ -373,6 +379,7 @@ class MT35EApp:
             "Симулятор: поддерживает реальную последовательность MT35E (10 85, 27 01/02, 31 FD/01/02/08, "
             "83, 34/36/37 с 3-байтным адресом, 11 01, 3B, 82) и стандартные сервисы 23/35/36/3D."
         )
+        self._append_log(f"{DONATION_TEXT}: {get_donation_url()}")
 
     # ------------------------------------------------------------------
     # UI construction
@@ -440,6 +447,10 @@ class MT35EApp:
         ttk.Label(header, text="v0.1 · экспериментальный инструмент", style="Subtitle.TLabel").grid(
             row=0, column=1, sticky="e"
         )
+        self.btn_donate = ttk.Button(
+            header, text="☕ Автору на кофе", command=self._open_donation
+        )
+        self.btn_donate.grid(row=1, column=1, sticky="e", pady=(2, 0))
 
         # Connection bar
         conn = ttk.LabelFrame(root, text=" Адаптер ", padding=(10, 8))
@@ -3198,6 +3209,139 @@ class MT35EApp:
 
         self._spawn("tp", work)
 
+    # ------------------------------------------------------------------
+    # Donation dialog ("автору на кофе")
+    # ------------------------------------------------------------------
+    def _open_donation(self) -> None:
+        win = self._donation_window
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            self._donation_window = None
+        url = get_donation_url()
+        self._donation_link = url
+        win = tk.Toplevel(self.root)
+        self._donation_window = win
+        win.title("Поддержать автора")
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", self._donation_close)
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or self.root.cget("background")
+        except Exception:  # noqa: BLE001
+            bg = self.root.cget("background")
+        ttk.Style()
+        frame = ttk.Frame(win, padding=20)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="☕", font=("Helvetica", 40)).pack(pady=(0, 4))
+        ttk.Label(
+            frame,
+            text=DONATION_TEXT,
+            font=("Helvetica", 15, "bold"),
+            wraplength=440,
+            justify="center",
+        ).pack()
+        ttk.Label(
+            frame,
+            text="Проект развивается на энтузиазме. Спасибо за любую поддержку!",
+            style="Subtitle.TLabel",
+            wraplength=440,
+            justify="center",
+        ).pack(pady=(6, 12))
+        if url:
+            link_color = "#79c0ff" if self._is_dark_theme() else "#0969da"
+            link = tk.Label(
+                frame,
+                text=url,
+                fg=link_color,
+                bg=bg,
+                cursor="hand2",
+                font=("Helvetica", 12, "underline"),
+            )
+            link.pack(pady=(0, 12))
+            link.bind("<Button-1>", lambda _e: self._donation_open_url())
+            self._donation_link_label = link
+        else:
+            ttk.Label(
+                frame, text="Ссылка на донаты пока не настроена.", style="Danger.TLabel"
+            ).pack(pady=(0, 12))
+            self._donation_link_label = None
+        row = ttk.Frame(frame)
+        row.pack()
+        self.btn_donation_open = ttk.Button(
+            row,
+            text=f"Открыть {DONATION_PLATFORM}",
+            style="Action.TButton",
+            command=self._donation_open_url,
+            state="normal" if url else "disabled",
+        )
+        self.btn_donation_open.pack(side="left")
+        self.btn_donation_copy = ttk.Button(
+            row,
+            text="Скопировать ссылку",
+            command=self._donation_copy_link,
+            state="normal" if url else "disabled",
+        )
+        self.btn_donation_copy.pack(side="left", padx=(8, 0))
+        ttk.Button(row, text="Закрыть", command=self._donation_close).pack(side="left", padx=(8, 0))
+        self.donation_status_var.set("")
+        ttk.Label(frame, textvariable=self.donation_status_var, style="Subtitle.TLabel").pack(
+            pady=(10, 0)
+        )
+        win.update_idletasks()
+        try:
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_width()) // 2)
+            y = self.root.winfo_rooty() + max(
+                0, (self.root.winfo_height() - win.winfo_height()) // 3
+            )
+            win.geometry(f"+{x}+{y}")
+        except Exception:  # noqa: BLE001
+            pass
+        win.lift()
+        win.focus_force()
+
+    def _donation_open_url(self) -> None:
+        url = self._donation_link or get_donation_url()
+        if not url:
+            self.donation_status_var.set("Ссылка на донаты пока не настроена.")
+            return
+        try:
+            webbrowser.open(url, new=2)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Не удалось открыть ссылку", f"{url}: {exc}")
+            return
+        self.donation_status_var.set(f"Открыто в браузере: {url}")
+        self._append_log(f"Донат: открыта ссылка {url}")
+
+    def _donation_copy_link(self) -> None:
+        url = self._donation_link or get_donation_url()
+        if not url:
+            self.donation_status_var.set("Ссылка на донаты пока не настроена.")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            self.root.update_idletasks()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Не удалось скопировать ссылку", str(exc))
+            return
+        self.donation_status_var.set("Ссылка скопирована в буфер обмена")
+        self._append_log("Донат: ссылка скопирована в буфер обмена")
+
+    def _donation_close(self) -> None:
+        win, self._donation_window = self._donation_window, None
+        self._donation_link_label = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _on_cancel(self) -> None:
         if self.busy_name in ("read", "verify"):
             self.cancel_event.set()
@@ -3208,6 +3352,7 @@ class MT35EApp:
     # Window close
     # ------------------------------------------------------------------
     def _on_close(self) -> None:
+        self._donation_close()
         if self.busy and self.busy_name == "program":
             messagebox.showwarning(
                 "Идёт прошивка MT35E",

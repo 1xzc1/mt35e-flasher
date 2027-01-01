@@ -71,6 +71,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_firmware_editor_tab_flow(self):
         self._run_scenario("editor")
 
+    def test_donation_dialog_and_link(self):
+        self._run_scenario("donate")
+
 
 if __name__ == "__main__":
     unittest.main()

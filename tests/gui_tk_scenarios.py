@@ -524,6 +524,41 @@ def scenario_editor() -> None:
         _close_app(app, patches)
 
 
+def scenario_donate() -> None:
+    app, patches, mocks = _open_app(sim=True)
+    showerror = mocks[0]
+    try:
+        assert hasattr(app, "btn_donate")
+        assert "кофе" in str(app.btn_donate.cget("text")).lower()
+        app._open_donation()
+        app.root.update()
+        assert app._donation_window is not None
+        assert app._donation_link == "https://boosty.to/bugaevegor"
+        assert app._donation_link_label is not None
+        assert app._donation_link_label.cget("text") == "https://boosty.to/bugaevegor"
+        assert "кофе" in app._donation_window.title().lower() or app._donation_window.title()
+        with mock.patch("mt35e_flasher.gui.webbrowser.open", return_value=True) as wb:
+            app._donation_open_url()
+            assert wb.call_count == 1, wb.call_args
+            assert wb.call_args.args[0] == "https://boosty.to/bugaevegor"
+        assert "Открыто в браузере" in app.donation_status_var.get(), app.donation_status_var.get()
+        app._donation_copy_link()
+        assert "скопирована" in app.donation_status_var.get(), app.donation_status_var.get()
+        assert app.root.clipboard_get() == "https://boosty.to/bugaevegor"
+        # A second click focuses the existing dialog instead of opening another one.
+        win = app._donation_window
+        app._open_donation()
+        assert app._donation_window is win
+        app._donation_close()
+        assert app._donation_window is None
+        assert not showerror.called, showerror.call_args
+        log_text = app.log_text.get("1.0", "end")
+        assert "автору на кофе" in log_text.lower(), log_text[:500]
+    finally:
+        app._donation_close()
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
@@ -531,6 +566,7 @@ _SCENARIOS = {
     "wizard": scenario_wizard,
     "openfix": scenario_openfix,
     "editor": scenario_editor,
+    "donate": scenario_donate,
 }
 
 
