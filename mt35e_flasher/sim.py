@@ -323,15 +323,17 @@ class SimulatedMT35EEcu:
         return bytes([0x7E])
 
     def _ident_80_default(self) -> bytes:
+        # Post-SPS layout of the real ECU: the identity tokens match the
+        # x0900001 stock image catalog (12249823 JY / FHWC / D06001 / Z16XEP).
         return (
             self.vin[:17].ljust(17, b" ")
             + self.shopcode[:10].ljust(10, b" ")
             + b" "
             + self.prog_date_bcd[:3]
             + b"DEL  "
-            + b"011D22995055562925 "
-            + b"EZFHWD\x00\x07"
-            + b"D060015Z16XEP\x1d\x02"
+            + b"011D22995012249823 JY"
+            + b"FHWC\x00\x06"
+            + b"D06001Z16XEP\x1d\x02"
             + b"POP3309 "
         )
 

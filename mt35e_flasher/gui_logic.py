@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from .compat import SoftwareCompat
 from .firmware import FirmwareError, FirmwareImage, format_size, load_firmware
 from .mt35e import (
     MT35E_CAL_CHECKSUM_MARKER,
@@ -128,6 +129,27 @@ class ImageReport:
         return out
 
 
+def find_matching_images(
+    sha256: str, size: int, dirs: Sequence[str | Path] = ()
+) -> list[str]:
+    """Return paths of local ``*.bin`` files matching the given size and SHA-256."""
+    digest = sha256.lower()
+    matches: list[str] = []
+    for raw_dir in dirs:
+        directory = Path(raw_dir)
+        if not directory.is_dir():
+            continue
+        for candidate in sorted(directory.glob("*.bin")):
+            try:
+                if candidate.stat().st_size != size:
+                    continue
+                if hashlib.sha256(candidate.read_bytes()).hexdigest() == digest:
+                    matches.append(str(candidate))
+            except OSError:
+                continue
+    return matches
+
+
 def inspect_image_file(path: str | Path) -> ImageReport:
     """Inspect a .bin/.hex image or a gzip-compressed SPS cache file (.bin1)."""
     p = Path(path).expanduser()
@@ -223,6 +245,7 @@ def build_preflight_report(
     ecu_error: str | None = None,
     shopcode: str | None = None,
     prog_date: str | None = None,
+    software_compat: SoftwareCompat | None = None,
 ) -> PreflightReport:
     """Format safe pre-flight checks: image, voltage, ECU identification.
 
@@ -302,6 +325,11 @@ def build_preflight_report(
         lines.append(f"✓ Shopcode (1A 80): {shopcode}{date_txt}")
     elif ecu_is_mt35e:
         lines.append("? Shopcode: не найден в ответе 1A 80")
+
+    if software_compat is not None:
+        lines.extend(software_compat.lines())
+        if not software_compat.ok:
+            ok = False
 
     lines.append("☐ SPS/Tech2Win закрыты — проверьте вручную")
     lines.append(

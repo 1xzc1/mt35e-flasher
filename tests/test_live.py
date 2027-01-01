@@ -14,8 +14,11 @@ from mt35e_flasher.live import (
     LIVE_CHANNELS,
     LIVE_CSV_HEADER,
     LIVE_FRAME_LEN,
+    FanDetector,
     changed_offsets,
     decode_live_frame,
+    fan_stage_from_byte,
+    fan_stage_from_raw,
     format_changed_bytes,
     format_frame_hex,
     read_live_frame,
@@ -142,6 +145,80 @@ class LiveDecodeTests(unittest.TestCase):
         dump = format_frame_hex(REAL_LIVE_FRAME)
         self.assertIn("00: 01 01 70 22", dump)
         self.assertIn("60: ", dump)
+
+
+def _fan_frame(status: int, ect_c: int) -> bytes:
+    data = bytearray(LIVE_FRAME_LEN)
+    data[19] = status
+    data[39] = (ect_c + 40) & 0xFF
+    return bytes(data)
+
+
+class FanDetectorTests(unittest.TestCase):
+    def test_stage_bits(self):
+        self.assertEqual(fan_stage_from_byte(0x00), 0)
+        self.assertEqual(fan_stage_from_byte(0x10), 1)
+        self.assertEqual(fan_stage_from_byte(0x11), 1)
+        self.assertEqual(fan_stage_from_byte(0x01), 0)
+        self.assertEqual(fan_stage_from_byte(0x20), 2)
+        self.assertEqual(fan_stage_from_byte(0x40), 3)
+        self.assertEqual(fan_stage_from_byte(0x80), 4)
+        self.assertEqual(fan_stage_from_byte(0x30), 2)
+        self.assertEqual(fan_stage_from_raw(b"\x00" * 19), 0)
+        self.assertEqual(fan_stage_from_raw(_fan_frame(0x10, 108)), 1)
+
+    def test_detects_on_off_and_remembers_temperatures(self):
+        det = FanDetector()
+        self.assertIsNone(det.update(_fan_frame(0x00, 100), 0.0))
+        ev = det.update(_fan_frame(0x11, 108), 1.0)
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.kind, "on")
+        self.assertEqual(ev.stage, 1)
+        self.assertEqual(ev.ect_c, 108.0)
+        self.assertEqual(ev.elapsed_s, 1.0)
+        self.assertIn("ВКЛ (ступень 1) при ECT 108 °C", ev.describe())
+        # No event while the status does not change.
+        self.assertIsNone(det.update(_fan_frame(0x11, 109), 2.0))
+        self.assertEqual(len(det.events), 1)
+        ev = det.update(_fan_frame(0x00, 105), 10.0)
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.kind, "off")
+        self.assertEqual(ev.previous_stage, 1)
+        self.assertEqual(ev.ect_c, 105.0)
+        self.assertIn("ВЫКЛ при ECT 105 °C", ev.describe())
+        self.assertEqual(det.stage, 0)
+        self.assertEqual(det.last_on_ect_c, 108.0)
+        self.assertEqual(det.last_off_ect_c, 105.0)
+        status = det.status_text()
+        self.assertIn("ВЫКЛ", status)
+        self.assertIn("вкл при 108 °C", status)
+        self.assertIn("выкл при 105 °C", status)
+
+    def test_stage_up_and_down(self):
+        det = FanDetector()
+        det.update(_fan_frame(0x10, 108), 0.0)
+        ev = det.update(_fan_frame(0x20, 112), 1.0)
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.kind, "up")
+        self.assertEqual(ev.previous_stage, 1)
+        self.assertEqual(ev.stage, 2)
+        self.assertIn("ступень 1 → 2", ev.describe())
+        self.assertIn("ступень 2", det.status_text())
+        ev = det.update(_fan_frame(0x10, 109), 2.0)
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.kind, "down")
+        self.assertEqual(ev.stage, 1)
+        self.assertIn("снижение", ev.describe())
+
+    def test_status_before_any_transition(self):
+        det = FanDetector()
+        self.assertEqual(
+            det.status_text(), "Вентилятор: ВЫКЛ · переходы ещё не зафиксированы"
+        )
 
 
 class LiveSimTests(unittest.TestCase):

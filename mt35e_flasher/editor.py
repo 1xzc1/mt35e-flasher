@@ -15,6 +15,7 @@ import base64
 import gzip
 import hashlib
 import re
+import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,6 +134,7 @@ class FirmwareEditor:
             )
         self.loaded_bytes = loaded
         self.path: str | None = str(path) if path is not None else None
+        self.changes_report_path: Path | None = None
         self.checksum_fixed_on_load = not mt35e_verify_calibration_checksum(loaded)
         baseline = mt35e_fix_calibration_checksum(loaded)
         self._baseline = bytearray(baseline)
@@ -303,16 +305,196 @@ class FirmwareEditor:
             raw.append(raw_for_ect(on_c))
         self._set_fan_raw(raw)
 
+    # -- changes report ----------------------------------------------------
+    @staticmethod
+    def _egr_state_of(data: bytes) -> ToggleState:
+        maps_zero = all(b == 0 for start, end in EGR_MAP_RANGES for b in data[start:end])
+        masks_zero = all(bytes(data[off : off + 2]) == b"\x00\x00" for off in EGR_MASK_WORDS)
+        if maps_zero and masks_zero:
+            return ToggleState(False, "EGR отключён: карты открытия и маски P0400/P1405 обнулены")
+        if not maps_zero and not masks_zero:
+            return ToggleState(True, "EGR активен: карты открытия и маски P0400/P1405 на месте")
+        return ToggleState(None, "EGR: смешанное состояние")
+
+    @staticmethod
+    def _e2_state_of(data: bytes) -> ToggleState:
+        zero_count = sum(
+            1 for off in E2_MASK_WORDS if bytes(data[off : off + 2]) == b"\x00\x00"
+        )
+        if zero_count == len(E2_MASK_WORDS):
+            return ToggleState(True, "E2 включён: маски P0136/P0141/P0420 обнулены")
+        if zero_count == 0:
+            return ToggleState(False, "E2 выключен: маски P0136/P0141/P0420 активны")
+        return ToggleState(None, f"E2: смешанное состояние ({zero_count} из {len(E2_MASK_WORDS)})")
+
+    @staticmethod
+    def _fan_profile_of_raw(raw: Sequence[int]) -> str:
+        tup = tuple(raw)
+        if tup == FAN_PRESET_RAW:
+            return f"Наш профиль {FAN_PRESET_NAME}"
+        if tup == FAN_STOCK_RAW:
+            return "Стоковый профиль"
+        return "Пользовательский профиль"
+
+    @staticmethod
+    def _fan_stages_of_raw(raw: Sequence[int]) -> list[FanStageC]:
+        return [
+            FanStageC(
+                stage=i + 1,
+                on_c=ect_from_raw(raw[2 * i + 1]),
+                off_c=ect_from_raw(raw[2 * i]),
+            )
+            for i in range(FAN_STAGES)
+        ]
+
+    def changes_report(self, saved_path: str | Path | None = None) -> str:
+        """Human-readable summary of edits relative to the opened image."""
+        before = bytes(self._baseline)
+        after = bytes(self.data)
+        saved = Path(saved_path).expanduser() if saved_path is not None else (
+            Path(self.path) if self.path else None
+        )
+        lines: list[str] = [
+            "Отчёт об изменениях MT35E Flasher",
+            f"Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Исходный файл: {self.path or '(не указан)'}",
+            f"Сохранённый файл: {saved or '(не указан)'}",
+            f"Размер: {len(after)} байт",
+            "",
+            "Изменения относительно исходного образа:",
+        ]
+
+        # EGR
+        egr_before = self._egr_state_of(before)
+        egr_after = self._egr_state_of(after)
+        b_txt = _state_label(egr_before.enabled)
+        a_txt = _state_label(egr_after.enabled)
+        if egr_before.enabled == egr_after.enabled:
+            lines.append(f"  EGR: без изменений ({a_txt})")
+        else:
+            lines.append(f"  EGR: {b_txt} -> {a_txt}")
+            if egr_after.enabled is False:
+                lines.append(
+                    "    обнулены карты открытия 0x724D0..0x726CD (2×255 байт) и маски "
+                    "P0400/P1405 (0x72CA6/8/A, 0x72CFC/FE)"
+                )
+            elif egr_after.enabled is True:
+                lines.append("    восстановлены карты открытия EGR и маски P0400/P1405")
+
+        # E2
+        e2_before = self._e2_state_of(before)
+        e2_after = self._e2_state_of(after)
+        b_txt = _state_label(e2_before.enabled)
+        a_txt = _state_label(e2_after.enabled)
+        if e2_before.enabled == e2_after.enabled:
+            lines.append(f"  E2: без изменений ({a_txt})")
+        else:
+            lines.append(f"  E2: {b_txt} -> {a_txt}")
+            if e2_after.enabled is True:
+                lines.append(
+                    "    обнулены маски P0136 (×3), P0141, P0420 "
+                    "(0x72C6A/6C/6E/70/AC)"
+                )
+            elif e2_after.enabled is False:
+                lines.append("    восстановлены маски P0136 (×3), P0141, P0420")
+
+        # Fan
+        raw_before = tuple(before[FAN_H_OFF : FAN_H_OFF + 2 * FAN_STAGES])
+        raw_after = tuple(after[FAN_H_OFF : FAN_H_OFF + 2 * FAN_STAGES])
+        fan_before = self._fan_profile_of_raw(raw_before)
+        fan_after = self._fan_profile_of_raw(raw_after)
+        if raw_before == raw_after:
+            stages_txt = ", ".join(
+                f"С{s.stage} {s.on_c}/{s.off_c}"
+                for s in self._fan_stages_of_raw(raw_after)
+            )
+            lines.append(f"  Вентилятор: без изменений ({fan_after}; {stages_txt} °C)")
+        else:
+            lines.append(f"  Вентилятор: {fan_before} -> {fan_after}")
+            before_stages = self._fan_stages_of_raw(raw_before)
+            after_stages = self._fan_stages_of_raw(raw_after)
+            for sb, sa in zip(before_stages, after_stages):
+                if (sb.on_c, sb.off_c) != (sa.on_c, sa.off_c):
+                    lines.append(
+                        f"    Ступень {sa.stage}: {sb.on_c}/{sb.off_c} -> "
+                        f"{sa.on_c}/{sa.off_c} °C (вкл/выкл)"
+                    )
+            lines.append(
+                "    таблица H 0x73398..0x7339F: "
+                + " ".join(f"{b:02X}" for b in raw_before)
+                + " -> "
+                + " ".join(f"{b:02X}" for b in raw_after)
+            )
+
+        # Checksums
+        stored_before = int.from_bytes(before[0x70000:0x70002], "little")
+        stored_after = int.from_bytes(after[0x70000:0x70002], "little")
+        sum_before = mt35e_image_checksum(before)
+        sum_after = mt35e_image_checksum(after)
+        lines.append(
+            f"  Внутренняя КС: {stored_before:04X} -> {stored_after:04X} (маркер "
+            f"0x{after[0x70002]:02X}); 31 02 (sum16): {sum_before:04X} -> {sum_after:04X}"
+        )
+        if self.checksum_fixed_on_load:
+            orig_stored = int.from_bytes(self.loaded_bytes[0x70000:0x70002], "little")
+            lines.append(
+                f"    примечание: при открытии внутренняя КС в файле была {orig_stored:04X} "
+                f"и исправлена в памяти на {stored_before:04X}"
+            )
+
+        # Byte diff ranges
+        ranges: list[tuple[int, int]] = []
+        i = 0
+        n = len(after)
+        while i < n:
+            if before[i] == after[i]:
+                i += 1
+                continue
+            start = i
+            while i < n and before[i] != after[i]:
+                i += 1
+            ranges.append((start, i))
+        total = sum(e - s for s, e in ranges)
+        if not ranges:
+            lines.append("  Изменения байт: нет")
+        else:
+            lines.append(
+                f"  Изменено байт: {total} в {len(ranges)} диапазон(ах):"
+            )
+            for start, end in ranges:
+                lines.append(f"    0x{start:05X}..0x{end - 1:05X} — {end - start} байт")
+        lines.append("")
+        lines.append("Отчёт сформирован автоматически MT35E Flasher.")
+        return "\n".join(lines) + "\n"
+
     # -- saving ------------------------------------------------------------
     def save_as(self, path: str | Path) -> Path:
         target = Path(path).expanduser()
         self._recalc_checksum()
+        report = self.changes_report(saved_path=target)
         FirmwareImage(data=bytes(self.data)).write_atomic(target)
+        report_path = changes_report_path_for(target)
+        report_path.write_text(report, encoding="utf-8")
+        self.changes_report_path = report_path
         self.path = str(target)
         self._baseline = bytearray(self.data)
         self.loaded_bytes = bytes(self.data)
         self.checksum_fixed_on_load = False
         return target
+
+
+def _state_label(enabled: bool | None) -> str:
+    if enabled is True:
+        return "ВКЛ"
+    if enabled is False:
+        return "ВЫКЛ"
+    return "СМЕШАННО"
+
+
+def changes_report_path_for(path: str | Path) -> Path:
+    """Path of the ``<name>_changes.txt`` report next to a saved image."""
+    p = Path(path).expanduser()
+    return p.with_name(f"{p.stem}_changes.txt")
 
 
 def default_edited_path(path: str | Path) -> Path:

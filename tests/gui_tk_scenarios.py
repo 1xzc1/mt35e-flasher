@@ -247,6 +247,35 @@ def scenario_live_initial() -> None:
         assert str(app.btn_live_stop.cget("state")) == "disabled"
         assert str(app.btn_live_save.cget("state")) == "disabled"
         assert "Live данные" in _tabs(app), _tabs(app)
+
+        # Fan detector in the Live tab: status bits raw[19] and ON/OFF temperatures.
+        from mt35e_flasher.live import FanDetector, decode_live_frame
+        from mt35e_flasher.sim import build_sim_live_frame
+
+        def frame(status: int, ect_c: float):
+            raw = bytearray(build_sim_live_frame(ect_c=ect_c))
+            raw[19] = status
+            return decode_live_frame(bytes(raw))
+
+        app._fan_detector = FanDetector()
+        app._live_prev_raw = None
+        app._live_samples = 0
+        app._live_log_samples.clear()
+        app._live_ect_min = None
+        app._live_ect_max = None
+        app._on_live_sample(frame(0x00, 100.0), time.time(), 0.0)
+        assert "ВЫКЛ" in app.live_fan_var.get(), app.live_fan_var.get()
+        assert "переходы ещё не зафиксированы" in app.live_fan_var.get()
+        app._on_live_sample(frame(0x11, 108.0), time.time(), 1.0)
+        assert "ВКЛ · ступень 1" in app.live_fan_var.get(), app.live_fan_var.get()
+        assert "вкл при 108 °C" in app.live_fan_var.get(), app.live_fan_var.get()
+        app._on_live_sample(frame(0x00, 105.0), time.time(), 2.0)
+        fan_text = app.live_fan_var.get()
+        assert "ВЫКЛ" in fan_text and "вкл при 108 °C" in fan_text, fan_text
+        assert "выкл при 105 °C" in fan_text, fan_text
+        log_text = app.log_text.get("1.0", "end")
+        assert "Вентилятор: ВКЛ (ступень 1) при ECT 108 °C" in log_text, log_text
+        assert "Вентилятор: ВЫКЛ при ECT 105 °C (была ступень 1)" in log_text, log_text
     finally:
         _close_app(app, patches)
 
@@ -293,7 +322,10 @@ def scenario_wizard() -> None:
         _pump(app, lambda: not app.busy)
         assert app.prog_vin_var.get() == "W0L0TEST000000001", app.prog_vin_var.get()
         assert app.prog_shopcode_var.get() == "T123456789", app.prog_shopcode_var.get()
-        assert "Shopcode (1A 80): T123456789" in app.preflight_text.get("1.0", "end")
+        preflight_text = app.preflight_text.get("1.0", "end")
+        assert "Shopcode (1A 80): T123456789" in preflight_text
+        assert "✓ Совместимость ПО (1A 80 ↔ образ)" in preflight_text, preflight_text
+        assert "12249823 JY" in preflight_text and "FHWC" in preflight_text, preflight_text
         assert "shopcode T123456789" in app.prog_preflight_var.get(), app.prog_preflight_var.get()
         assert "Проверка пройдена" in app.prog_preflight_var.get(), app.prog_preflight_var.get()
         assert "Проверить готовность" in app.prog_ready_var.get() or "Не готово" in app.prog_ready_var.get()
@@ -505,6 +537,12 @@ def scenario_editor() -> None:
         assert saved.exists(), "edited file not saved"
         assert saved.read_bytes() == combo_src.read_bytes(), "edited combo should match the candidate"
         assert "Изменений нет" in app.editor_status_var.get(), app.editor_status_var.get()
+        changes = Path.cwd() / "combo_edited_changes.txt"
+        assert changes.exists(), "changes report not saved"
+        changes_text = changes.read_text(encoding="utf-8")
+        assert "Отчёт об изменениях MT35E Flasher" in changes_text, changes_text
+        assert "Изменения байт: нет" in changes_text, changes_text
+        assert "combo_edited_changes.txt" in app.log_text.get("1.0", "end")
         assert "несохранённые" not in app.editor_meta_var.get()
         assert app.image_path_var.get() == str(saved)
         image_info = app.image_text.get("1.0", "end")
@@ -671,6 +709,43 @@ def scenario_backup_gui() -> None:
         _close_app(app, patches)
 
 
+def scenario_mt35e_read() -> None:
+    app, patches, mocks = _open_app(sim=True, initial_tab="mt35e")
+    showerror = mocks[0]
+    try:
+        app._on_connect()
+        _pump(app, lambda: not app.busy and app.session is not None)
+        app.mt35e_sub_nb.select(app.tab_mt35e_checks)
+        app.root.update()
+        assert not app.btn_mt35e_read.instate(["disabled"]), app.btn_mt35e_read.cget("state")
+        app.mt35e_read_path_var.set("read_test.bin")
+        app._do_mt35e_read()
+        _pump(
+            app,
+            lambda: not app.busy and "Готово:" in app.mt35e_read_status_var.get(),
+            timeout=25.0,
+        )
+        out = Path("read_test.bin")
+        assert out.exists(), "read output file not created"
+        assert out.stat().st_size == 491520, out.stat().st_size
+        text = app.mt35e_read_text.get("1.0", "end")
+        assert "[OK] Прочитано: read_test.bin — 480 КиБ (491520 байт)" in text, text
+        assert "SHA-256" in text, text
+        assert "Сверка SHA-256 (сток):" in text, text
+        assert (
+            "отличается от стокового образа SPS" in text
+            or "совпадает со стоковым образом SPS" in text
+        ), text
+        assert float(app.mt35e_read_progress.get()) == 100.0, app.mt35e_read_progress.get()
+        assert "Готово: read_test.bin" in app.mt35e_read_status_var.get(), app.mt35e_read_status_var.get()
+        log_text = app.log_text.get("1.0", "end")
+        assert "Чтение MT35E: read_test.bin" in log_text, log_text[-1500:]
+        assert "выполнено" in log_text
+        assert not showerror.called, showerror.call_args
+    finally:
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
@@ -681,6 +756,7 @@ _SCENARIOS = {
     "donate": scenario_donate,
     "j2534": scenario_j2534_select,
     "backup_gui": scenario_backup_gui,
+    "mt35e_read": scenario_mt35e_read,
 }
 
 

@@ -30,6 +30,7 @@ from .gui_logic import (
     default_fixed_path,
     detect_local_shopcode,
     evaluate_program_readiness,
+    find_matching_images,
     fix_image_checksum_file,
     format_program_progress,
     inspect_image_file,
@@ -44,15 +45,18 @@ from .editor import (
     load_image_bytes,
 )
 from .backup import make_live_backup
+from .compat import check_software_compat
 from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
 from .j2534 import discover_j2534_dlls, is_chipsoft_info
 from .kwp import format_hex
 from .power import keep_awake
 from .live import (
+    FAN_STATUS_OFFSET,
     LIVE_CHANNELS,
     LIVE_CSV_HEADER,
     LIVE_FRAME_LEN,
     LIVE_LOCAL_ID,
+    FanDetector,
     LiveSample,
     changed_offsets,
     format_changed_bytes,
@@ -70,6 +74,7 @@ from .mt35e import (
     decode_ident_value,
     identify_ecu,
     mt35e_program_flash,
+    mt35e_read_flash,
     mt35e_unlock,
     read_dtc_auto,
     read_ecu_ident_80,
@@ -343,11 +348,19 @@ class MT35EApp:
         self._preflight_report: PreflightReport | None = None
         self._preflight_image_path = ""
         self._preflight_pending_path = ""
+        # Read MT35E 2.1 FLASH (GUI button, read-only 23)
+        self.mt35e_read_path_var = tk.StringVar(value="")
+        self.mt35e_read_progress = tk.DoubleVar(value=0.0)
+        self.mt35e_read_status_var = tk.StringVar(
+            value="Чтение FLASH MT35E 2.1 (только чтение, 1967 блоков по 250 байт)."
+        )
         # Expert mode: show legacy KWP2000 tab on real adapter and skip terminal confirmations
         self.expert_var = tk.BooleanVar(value=False)
         self._experimental_tab_visible = False
         # Live data tab (read-only KWP 21 01)
         self.live_ect_var = tk.StringVar(value="— °C")
+        self.live_fan_var = tk.StringVar(value="Вентилятор: —")
+        self._fan_detector: FanDetector | None = None
         self.live_status_var = tk.StringVar(value="Не подключено")
         self.live_changed_var = tk.StringVar(value="")
         self.live_interval_var = tk.StringVar(value="0.5")
@@ -615,6 +628,13 @@ class MT35EApp:
             anchor="w"
         )
         ttk.Label(ect_box, text="PID 0x05 · сырьё A − 40 °C", style="Subtitle.TLabel").pack(anchor="w")
+        ttk.Label(
+            ect_box,
+            textvariable=self.live_fan_var,
+            style="Subtitle.TLabel",
+            justify="left",
+            wraplength=360,
+        ).pack(anchor="w", pady=(4, 0))
         info_box = ttk.LabelFrame(card, text=" Состояние опроса ", padding=(10, 6))
         info_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         ttk.Label(info_box, textvariable=self.live_status_var, justify="left").pack(anchor="w")
@@ -736,6 +756,53 @@ class MT35EApp:
         self.preflight_text.grid(row=1, column=0, sticky="nsew")
         self.preflight_text.configure(state="disabled")
 
+        # --- read ECU FLASH (MT35E 2.1, read-only) ----------------------
+        rf = ttk.LabelFrame(
+            f,
+            text=" Чтение FLASH ЭБУ (MT35E 2.1, только чтение — SPS-диалект 23) ",
+            padding=(10, 8),
+        )
+        rf.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        rf.columnconfigure(1, weight=1)
+        rf.rowconfigure(4, weight=1)
+        ttk.Label(rf, text="Файл:").grid(row=0, column=0, sticky="w")
+        self.mt35e_read_entry = ttk.Entry(rf, textvariable=self.mt35e_read_path_var)
+        self.mt35e_read_entry.grid(row=0, column=1, sticky="ew", padx=(6, 4), pady=2)
+        self.btn_mt35e_read_browse = ttk.Button(
+            rf, text="…", width=3, command=self._browse_mt35e_read_path
+        )
+        self.btn_mt35e_read_browse.grid(row=0, column=2, pady=2)
+        rrow = ttk.Frame(rf)
+        rrow.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 4))
+        self.btn_mt35e_read = ttk.Button(
+            rrow,
+            text="Считать прошивку ЭБУ (MT35E 2.1)",
+            style="Action.TButton",
+            command=self._do_mt35e_read,
+        )
+        self.btn_mt35e_read.pack(side="left")
+        ttk.Label(
+            rrow,
+            text="  491 520 байт · 1967 блоков · ~10–13 мин · автосверка SHA-256 со стоком",
+            style="Subtitle.TLabel",
+        ).pack(side="left")
+        ttk.Progressbar(rf, variable=self.mt35e_read_progress, maximum=100.0).grid(
+            row=2, column=0, columnspan=3, sticky="ew"
+        )
+        ttk.Label(
+            rf, textvariable=self.mt35e_read_status_var, style="Subtitle.TLabel", justify="left"
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(3, 4))
+        self.mt35e_read_text = tk.Text(
+            rf, wrap="word", height=5, font=MONO_FONT, relief="solid", borderwidth=1
+        )
+        self.mt35e_read_text.grid(row=4, column=0, columnspan=3, sticky="nsew")
+        self.mt35e_read_text.configure(state="disabled")
+        self._set_text(
+            self.mt35e_read_text,
+            "Нажмите «Считать прошивку ЭБУ (MT35E 2.1)» — файл сохранится в backups/ "
+            "(или по указанному пути), SHA-256 сравним со стоком и локальными образами.",
+        )
+
         ttk.Label(
             f,
             text="ℹ Пошаговая запись — на вкладке «Мастер прошивки (step-by-step)»: "
@@ -743,7 +810,7 @@ class MT35EApp:
             style="Subtitle.TLabel",
             wraplength=960,
             justify="left",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         self._set_text(self.unlock_text, "Нажмите «Проверить доступ (unlock)» — безопасная проверка SecurityAccess.")
         self._set_text(
@@ -1313,6 +1380,8 @@ class MT35EApp:
             self.btn_live_start,
             self.btn_unlock,
             self.btn_preflight,
+            self.btn_mt35e_read,
+            self.btn_mt35e_read_browse,
             self.btn_prog_preflight,
             self.btn_prog_read_shopcode,
             self.btn_read,
@@ -1355,6 +1424,7 @@ class MT35EApp:
             self.prog_vin_entry,
             self.prog_shopcode_entry,
             self.prog_date_entry,
+            self.mt35e_read_entry,
         ):
             w.configure(state=entry_state)
         check_state = "normal" if (connected and idle) else "disabled"
@@ -1563,6 +1633,63 @@ class MT35EApp:
         if path:
             self.image_path_var.set(path)
             self._do_image_check()
+
+    def _browse_mt35e_read_path(self) -> None:
+        default = str(Path("backups") / f"ecu_read_{time.strftime('%Y%m%d-%H%M%S')}.bin")
+        path = filedialog.asksaveasfilename(
+            title="Куда сохранить прочитанный FLASH ЭБУ",
+            defaultextension=".bin",
+            initialfile=Path(default).name,
+            filetypes=[("Бинарный образ MT35E", "*.bin"), ("Все файлы", "*.*")],
+        )
+        if path:
+            self.mt35e_read_path_var.set(path)
+
+    def _do_mt35e_read(self) -> None:
+        """Read the full MT35E 2.1 FLASH (491 520 bytes, read-only) into a file."""
+        session = self._require_session()
+        if session is None or self.busy:
+            return
+        out_text = self.mt35e_read_path_var.get().strip()
+        if not out_text:
+            out_text = str(Path("backups") / f"ecu_read_{time.strftime('%Y%m%d-%H%M%S')}.bin")
+            self.mt35e_read_path_var.set(out_text)
+        out = Path(out_text).expanduser()
+        if out.exists() and not messagebox.askyesno(
+            "Перезаписать файл?",
+            f"Файл {out} уже существует. Перезаписать его прочитанным образом?",
+        ):
+            return
+        self.mt35e_read_progress.set(0.0)
+        self.mt35e_read_status_var.set("Чтение FLASH ЭБУ: 0.0% · подготовка…")
+        self._set_text(self.mt35e_read_text, "Чтение FLASH MT35E 2.1 (только чтение)…")
+        self.progress_var.set(0.0)
+        self.progress_text_var.set("Чтение MT35E: подготовка…")
+        self._append_log(
+            f"Чтение FLASH MT35E 2.1 (только чтение, 23, {MT35E_PROG_BLOCKS} блоков) → {out}"
+        )
+
+        def work() -> tuple[Path, ImageReport, list[str]]:
+            started = time.monotonic()
+            last = {"t": 0.0, "done": 0}
+
+            def prog_cb(done: int, total: int) -> None:
+                now = time.monotonic()
+                if done >= total or now - last["t"] >= 0.1:
+                    last["t"] = now
+                    last["done"] = done
+                    self.q.put(("mt35e_read_progress", done, total, now - started))
+
+            with keep_awake():
+                data = mt35e_read_flash(session.client, progress=prog_cb)
+                img = FirmwareImage(data=data)
+                saved = img.write_atomic(out)
+            report = inspect_image_file(saved)
+            ref_dirs = [Path("incoming/dumps"), Path("work/x0900001")]
+            matches = find_matching_images(report.sha256, report.size, ref_dirs)
+            return saved, report, matches
+
+        self._spawn("mt35e_read", work)
 
     def _offer_checksum_fix(self, path: str, report: ImageReport) -> tuple[str, ImageReport]:
         """If the internal checksum is wrong/missing, offer to recalculate it."""
@@ -1872,6 +1999,14 @@ class MT35EApp:
                 vin = ident.vin
                 shopcode = ident.shopcode
                 prog_date = ident.programming_date
+            software_compat = None
+            if image is not None and image.is_prog_size:
+                try:
+                    image_bytes = load_image_bytes(image_path)
+                    raw80 = ident.values.get(0x80, b"") if ident is not None else b""
+                    software_compat = check_software_compat(image_bytes, raw80)
+                except Exception:  # noqa: BLE001
+                    software_compat = None
             return build_preflight_report(
                 image=image,
                 image_error=image_error,
@@ -1883,6 +2018,7 @@ class MT35EApp:
                 ecu_error=ident_error,
                 shopcode=shopcode,
                 prog_date=prog_date,
+                software_compat=software_compat,
             )
 
         self._spawn("preflight", work)
@@ -1983,7 +2119,12 @@ class MT35EApp:
                     ident = identify_ecu(session.client, ids=(0x80, 0x81, 0x82, 0x90))
                     if not ident.looks_like_mt35e:
                         raise FlashError("ЭБУ не опознан как MT35E/Delphi — запись отменена")
-                    self.q.put(("prog_step", "Повторная проверка ЭБУ и питания перед записью — выполнено"))
+                    compat = check_software_compat(img.data, ident.values.get(0x80, b""))
+                    if not compat.ok:
+                        raise FlashError(
+                            "Совместимость ПО не подтверждена: " + compat.summary + " — запись отменена"
+                        )
+                    self.q.put(("prog_step", "Повторная проверка ЭБУ, ПО и питания перед записью — выполнено"))
 
                     self.q.put(
                         (
@@ -2099,6 +2240,15 @@ class MT35EApp:
             self.prog_progress_var.set(format_program_progress(done, total, elapsed))
             self.progress_var.set(pct)
             self.progress_text_var.set(f"Прошивка MT35E: {pct:5.1f}%")
+        elif kind == "mt35e_read_progress":
+            done, total, elapsed = int(ev[1]), int(ev[2]), float(ev[3])
+            pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)
+            self.mt35e_read_progress.set(pct)
+            self.mt35e_read_status_var.set(
+                "Чтение FLASH MT35E: " + format_program_progress(done, total, elapsed)
+            )
+            self.progress_var.set(pct)
+            self.progress_text_var.set(f"Чтение MT35E: {pct:5.1f}%")
         elif kind == "progress":
             _kind, done, total, label = ev
             pct = 0.0 if total <= 0 else min(100.0, done * 100.0 / total)
@@ -2284,6 +2434,8 @@ class MT35EApp:
         self.progress_var.set(0.0)
         self.progress_text_var.set("Готово")
         self.live_ect_var.set("— °C")
+        self.live_fan_var.set("Вентилятор: —")
+        self._fan_detector = None
         self.live_status_var.set("Не подключено")
         self.live_changed_var.set("")
         self._live_prev_raw = None
@@ -2446,6 +2598,8 @@ class MT35EApp:
         for ch in LIVE_CHANNELS:
             self.live_tree.set(ch.key, "value", "—")
         self.live_ect_var.set("— °C")
+        self.live_fan_var.set("Вентилятор: — (ожидание кадра)")
+        self._fan_detector = FanDetector()
         self.live_changed_var.set("")
         self.live_status_var.set("Запуск опроса 21 01…")
         self.progress_text_var.set("Live данные: опрос…")
@@ -2533,6 +2687,15 @@ class MT35EApp:
         if ect is not None:
             self._live_ect_min = ect if self._live_ect_min is None else min(self._live_ect_min, ect)
             self._live_ect_max = ect if self._live_ect_max is None else max(self._live_ect_max, ect)
+        if self._fan_detector is None:
+            self._fan_detector = FanDetector()
+        fan_event = self._fan_detector.update(frame.raw, elapsed)
+        self.live_fan_var.set(self._fan_detector.status_text())
+        if fan_event is not None:
+            self._append_log(
+                f"[OK] Вентилятор: {fan_event.describe()} (t={elapsed:.1f} с, "
+                f"raw[{FAN_STATUS_OFFSET}]={frame.raw[FAN_STATUS_OFFSET]:02X}) — выполнено"
+            )
         prev = self._live_prev_raw
         changed = changed_offsets(prev, frame.raw)
         if self._live_samples == 1:
@@ -2909,8 +3072,13 @@ class MT35EApp:
         except Exception:  # noqa: BLE001
             pass
         self._editor_refresh_all()
+        report_note = (
+            f"; отчёт об изменениях: {ed.changes_report_path}"
+            if ed.changes_report_path is not None
+            else ""
+        )
         self._append_log(
-            f"[OK] Редактор: сохранено {saved}; sum16 {ed.sum16:04X}; внутр. КС OK; "
+            f"[OK] Редактор: сохранено {saved}; sum16 {ed.sum16:04X}; внутр. КС OK{report_note}; "
             "файл подставлен в мастер прошивки — выполнено"
         )
 
@@ -3229,6 +3397,42 @@ class MT35EApp:
                     f"Pre-flight: {'безопасные проверки пройдены' if rep.ok else 'не всё готово (см. вкладку «Прошивка MT35E»)'}."
                 )
             self._update_actions()
+        elif name == "mt35e_read":
+            self.busy = False
+            self.busy_name = ""
+            self.progress_var.set(100.0)
+            self.progress_text_var.set("Чтение MT35E завершено")
+            self._update_actions()
+            saved, report, matches = result  # type: ignore[misc]
+            saved_path = Path(saved)
+            self.mt35e_read_progress.set(100.0)
+            self.mt35e_read_status_var.set(
+                f"Готово: {saved_path.name} — {format_size(report.size)}, SHA-256 {report.sha256[:16]}…"
+            )
+            match_txt = (
+                "✓ совпадает со стоковым образом SPS"
+                if report.is_stock
+                else "✗ отличается от стокового образа SPS"
+            )
+            lines = [f"[OK] Прочитано: {saved_path} — {format_size(report.size)}", ""]
+            lines.extend(report.lines())
+            lines.append(f"Сверка SHA-256 (сток): {match_txt}")
+            if matches:
+                names = ", ".join(Path(m).name for m in matches)
+                lines.append(f"Совпадение с локальными образами: {names}")
+            else:
+                lines.append("Совпадение с локальными образами: не найдено")
+            text = "\n".join(lines)
+            self._set_text(self.mt35e_read_text, text)
+            self._append_log(
+                f"[OK] Чтение MT35E: {saved_path} — {format_size(report.size)}, "
+                f"SHA-256 {report.sha256[:16]}…, {match_txt} — выполнено"
+            )
+            if not report.is_prog_size:
+                messagebox.showwarning(
+                    "Чтение MT35E: неожиданный размер",
+                    f"Прочитано {report.size} байт вместо {MT35E_PROG_SIZE}.",
+                )
         elif name in ("read", "verify"):
             self.busy = False
             self.busy_name = ""
@@ -3353,6 +3557,15 @@ class MT35EApp:
             self.progress_text_var.set("Live данные: ошибка")
             self._append_log(f"ОШИБКА (live): {message}")
             messagebox.showerror("Ошибка Live данных", message)
+            return
+        if name == "mt35e_read":
+            self.busy = False
+            self.busy_name = ""
+            self.mt35e_read_status_var.set(f"Ошибка чтения FLASH: {message}")
+            self.progress_text_var.set("Ошибка чтения MT35E — подробности в журнале")
+            self._update_actions()
+            self._append_log(f"ОШИБКА (mt35e_read): {message}")
+            messagebox.showerror("Ошибка чтения FLASH MT35E", message)
             return
         if name == "read_shopcode":
             try:

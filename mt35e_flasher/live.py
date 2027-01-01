@@ -130,6 +130,122 @@ def _be16(data: bytes, offset: int) -> float | None:
     return float(int.from_bytes(data[offset : offset + 2], "big"))
 
 
+# Fan status in byte 19 of the 21 01 block: bit 0x10 = stage 1, 0x20/0x40/0x80
+# = stages 2/3/4 (function 0xA004C8B0, D0001126 written by the fan state machine).
+# Verified on the real car: fan ON when raw[19] & 0x10 (observed 0x11 = 1st stage).
+FAN_STATUS_OFFSET = 19
+FAN_STAGE_BITS: tuple[tuple[int, int], ...] = (
+    (0x10, 1),
+    (0x20, 2),
+    (0x40, 3),
+    (0x80, 4),
+)
+
+
+def fan_stage_from_byte(value: int) -> int:
+    """Return fan stage 0..4 from byte 19 (highest active stage bit wins)."""
+    stage = 0
+    for mask, number in FAN_STAGE_BITS:
+        if value & mask:
+            stage = number
+    return stage
+
+
+def fan_stage_from_raw(raw: bytes) -> int:
+    """Fan stage 0..4 decoded from a raw 21 01 frame (byte 19)."""
+    if len(raw) <= FAN_STATUS_OFFSET:
+        return 0
+    return fan_stage_from_byte(raw[FAN_STATUS_OFFSET])
+
+
+def fan_stage_title(stage: int) -> str:
+    if stage <= 0:
+        return "ВЫКЛ"
+    return f"ВКЛ · ступень {stage}"
+
+
+@dataclass(frozen=True)
+class FanEvent:
+    """One fan stage transition detected in the live stream."""
+
+    kind: str  # "on" | "off" | "up" | "down"
+    stage: int
+    previous_stage: int
+    ect_c: float | None
+    elapsed_s: float
+
+    def describe(self) -> str:
+        ect = f"ECT {self.ect_c:.0f} °C" if self.ect_c is not None else "ECT —"
+        if self.kind == "on":
+            return f"ВКЛ (ступень {self.stage}) при {ect}"
+        if self.kind == "off":
+            return f"ВЫКЛ при {ect} (была ступень {self.previous_stage})"
+        if self.kind == "up":
+            return f"ступень {self.previous_stage} → {self.stage} при {ect}"
+        return f"ступень {self.previous_stage} → {self.stage} (снижение) при {ect}"
+
+
+class FanDetector:
+    """Track fan status and log ON/OFF temperatures while polling 21 01.
+
+    Read-only state machine: feed each decoded raw frame; it returns a
+    :class:`FanEvent` only when the stage in byte 19 changes.  The last
+    switching temperatures are remembered for display (e.g. "вкл при 108 °C /
+    выкл при 105 °C").
+    """
+
+    def __init__(self) -> None:
+        self.stage = 0
+        self.events: list[FanEvent] = []
+        self.last_on_ect_c: float | None = None
+        self.last_off_ect_c: float | None = None
+        self.last_on_stage: int | None = None
+        self.last_on_elapsed_s: float | None = None
+        self.last_off_elapsed_s: float | None = None
+
+    def update(self, raw: bytes, elapsed_s: float = 0.0) -> FanEvent | None:
+        new_stage = fan_stage_from_raw(raw)
+        old_stage = self.stage
+        if new_stage == old_stage:
+            return None
+        ect_c: float | None = None
+        if len(raw) >= 40:
+            ect_c = float(raw[39] - 40)
+        if old_stage == 0 and new_stage > 0:
+            kind = "on"
+            self.last_on_ect_c = ect_c
+            self.last_on_stage = new_stage
+            self.last_on_elapsed_s = elapsed_s
+        elif new_stage == 0 and old_stage > 0:
+            kind = "off"
+            self.last_off_ect_c = ect_c
+            self.last_off_elapsed_s = elapsed_s
+        elif new_stage > old_stage:
+            kind = "up"
+        else:
+            kind = "down"
+        self.stage = new_stage
+        event = FanEvent(
+            kind=kind,
+            stage=new_stage,
+            previous_stage=old_stage,
+            ect_c=ect_c,
+            elapsed_s=elapsed_s,
+        )
+        self.events.append(event)
+        return event
+
+    def status_text(self) -> str:
+        parts = [f"Вентилятор: {fan_stage_title(self.stage)}"]
+        if self.last_on_ect_c is not None:
+            parts.append(f"вкл при {self.last_on_ect_c:.0f} °C")
+        if self.last_off_ect_c is not None:
+            parts.append(f"выкл при {self.last_off_ect_c:.0f} °C")
+        if self.last_on_ect_c is None and self.last_off_ect_c is None:
+            parts.append("переходы ещё не зафиксированы")
+        return " · ".join(parts)
+
+
 def decode_live_frame(data: bytes, *, local_id: int = LIVE_LOCAL_ID) -> LiveFrame:
     """Decode a ``21 01`` data block (106 bytes after the ``61 01`` header).
 

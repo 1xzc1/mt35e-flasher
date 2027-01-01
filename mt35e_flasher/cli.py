@@ -72,6 +72,7 @@ from .mt35e import (
     write_flash_wma,
 )
 from .backup import make_live_backup
+from .compat import check_software_compat
 from .j2534 import discover_j2534_dlls
 from .power import keep_awake
 from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
@@ -994,6 +995,22 @@ def cmd_program(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                compat = check_software_compat(img.data, ident.values.get(0x80, b""))
+                if compat.ok:
+                    print(f"[OK] {compat.lines()[0].lstrip('✓ ')}")
+                elif not args.force_compat:
+                    print(
+                        "Ошибка: проверка совместимости ПО не пройдена:\n"
+                        + "\n".join(compat.lines())
+                        + "\nЗапись отменена. Если уверены — добавьте --force-compat.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                else:
+                    print(
+                        "WARNING: --force-compat — совместимость ПО не подтверждена: " + compat.summary,
+                        file=sys.stderr,
+                    )
                 mv, warn = check_battery(s.device)
                 if warn:
                     print(f"WARNING: {warn}")
@@ -1266,6 +1283,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="папка для живого бэкапа ЭБУ и JSON идентификаторов (по умолчанию backups)")
     p.add_argument("--skip-live-backup", action="store_true",
                    help="не читать живой бэкап ЭБУ и идентификаторы перед стиранием (на свой страх и риск)")
+    p.add_argument("--force-compat", action="store_true",
+                   help="разрешить запись, даже если токены 1A 80 не совпали с образом (на свой страх и риск)")
     p.add_argument("--allow-real-write", action="store_true",
                    help="разрешить реальную запись (стирание и перепрошивка ЭБУ!)")
     p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение PROGRAM")

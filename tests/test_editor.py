@@ -157,6 +157,39 @@ class EditorTests(unittest.TestCase):
             self.assertFalse(ed.has_unsaved_changes)
             self.assertEqual(out.read_bytes(), bytes(ed.data))
 
+    def test_save_as_writes_changes_report(self):
+        ed = FirmwareEditor(self.stock)
+        ed.set_egr(False)
+        ed.set_e2(True)
+        ed.set_fan_preset()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "tuned.bin"
+            ed.save_as(out)
+            report_path = out.with_name("tuned_changes.txt")
+            self.assertTrue(report_path.exists())
+            self.assertEqual(ed.changes_report_path, report_path)
+            report = report_path.read_text(encoding="utf-8")
+        self.assertIn("Отчёт об изменениях MT35E Flasher", report)
+        self.assertIn("EGR: ВКЛ -> ВЫКЛ", report)
+        self.assertIn("E2: ВЫКЛ -> ВКЛ", report)
+        self.assertIn("Вентилятор: Стоковый профиль -> Наш профиль 108/105", report)
+        self.assertIn("Ступень 1: 111/108 -> 108/105 °C", report)
+        self.assertIn("Внутренняя КС: 8AC6 -> 36F3", report)
+        self.assertIn("31 02 (sum16): 133E -> F401", report)
+        self.assertIn("обнулены карты открытия 0x724D0..0x726CD", report)
+        self.assertIn("таблица H 0x73398..0x7339F:", report)
+        self.assertIn("0x73398..0x7339F — 8 байт", report)
+        self.assertIn("Изменено байт:", report)
+
+    def test_changes_report_without_edits(self):
+        ed = FirmwareEditor(self.stock)
+        report = ed.changes_report(saved_path="copy.bin")
+        self.assertIn("EGR: без изменений (ВКЛ)", report)
+        self.assertIn("E2: без изменений (ВЫКЛ)", report)
+        self.assertIn("Вентилятор: без изменений (Стоковый профиль", report)
+        self.assertIn("Внутренняя КС: 8AC6 -> 8AC6", report)
+        self.assertIn("Изменения байт: нет", report)
+
     def test_load_bad_images_rejected(self):
         with self.assertRaises(FirmwareError):
             FirmwareEditor(b"\x00" * 1024)

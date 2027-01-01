@@ -151,7 +151,7 @@ def parse_ident_80(data: bytes) -> Ident80Info:
 
     Layout observed on a real Z16XEP MT35E 2.1 (before/after SPS):
       0..16   VIN (17 ASCII)
-      17..26  shopcode (10 ASCII, written by 3B 98; e.g. T506808437)
+      17..26  shopcode (10 ASCII, written by 3B 98; e.g. T000000000)
       27      space
       28..30  programming date BCD YY MM DD (3B 99; e.g. 26 12 31 = 2026-12-31)
       31..    DEL ... calibration/software/tester strings
