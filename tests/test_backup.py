@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mt35e_flasher.backup import make_live_backup
-from mt35e_flasher.mt35e import MT35E_PROG_SIZE
+from mt35e_flasher.backup import check_backup_target, make_live_backup
+from mt35e_flasher.mt35e import MT35E_PROG_SIZE, FlashError
 from mt35e_flasher.session import open_sim
 from mt35e_flasher.sim import SimulatedMT35EEcu
 
@@ -26,13 +26,16 @@ class LiveBackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             log_path = tmp_path / "logs" / "program.log"
+            steps: list[str] = []
             result = make_live_backup(
                 self.session.client,
                 out_dir=tmp_path / "backups",
                 log_path=log_path,
                 timestamp="20260101-120000",
                 progress=lambda d, t: progress.append((d, t)),
+                step=steps.append,
                 reset_delay_s=0.0,
+                settle_delay_s=0.0,
                 adapter_label="SIM",
                 voltage_mv=13800,
             )
@@ -70,6 +73,49 @@ class LiveBackupTests(unittest.TestCase):
             )
             # The session is left open again (11 01 + fast init) for programming.
             self.assertTrue(self.session.client.comm_active)
+            self.assertTrue(any("папка бэкапа" in s for s in steps), steps)
+            self.assertTrue(
+                any("Переинициализация после бэкапа" in s and "fast init" in s for s in steps),
+                steps,
+            )
+
+    def test_backup_target_checks_space_permissions_and_bad_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target = tmp_path / "new_backups"
+            check = check_backup_target(target, min_free_bytes=1)
+            self.assertEqual(check.path, target)
+            self.assertTrue(target.is_dir())
+            self.assertGreaterEqual(check.free_bytes, 1)
+            self.assertIn("запись доступна", check.line())
+            self.assertIn("свободно", check.line())
+            # No leftover probe files.
+            self.assertEqual(list(target.iterdir()), [])
+
+            with self.assertRaises(FlashError) as cm:
+                check_backup_target(target, min_free_bytes=10**18)
+            self.assertIn("недостаточно свободного места", str(cm.exception))
+
+            not_a_dir = tmp_path / "file.txt"
+            not_a_dir.write_text("x", encoding="utf-8")
+            with self.assertRaises(FlashError) as cm:
+                check_backup_target(not_a_dir)
+            self.assertIn("недоступна", str(cm.exception))
+
+    def test_backup_fails_before_reading_if_target_is_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "occupied"
+            bad.write_text("not a directory", encoding="utf-8")
+            with self.assertRaises(FlashError) as cm:
+                make_live_backup(
+                    self.session.client,
+                    out_dir=bad,
+                    reset_delay_s=0.0,
+                    settle_delay_s=0.0,
+                )
+            self.assertIn("живого бэкапа", str(cm.exception))
+            # Nothing was read from the ECU: session communication state unchanged.
+            self.assertTrue(self.session.client.comm_active)
 
     def test_second_backup_same_timestamp_gets_unique_name(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,12 +125,14 @@ class LiveBackupTests(unittest.TestCase):
                 out_dir=tmp_path,
                 timestamp="20260101-120000",
                 reset_delay_s=0.0,
+                settle_delay_s=0.0,
             )
             second = make_live_backup(
                 self.session.client,
                 out_dir=tmp_path,
                 timestamp="20260101-120000",
                 reset_delay_s=0.0,
+                settle_delay_s=0.0,
             )
             self.assertNotEqual(first.backup_path, second.backup_path)
             self.assertEqual(second.backup_path.name, "W0L0TEST000000001_20260101-120000_2.bin")

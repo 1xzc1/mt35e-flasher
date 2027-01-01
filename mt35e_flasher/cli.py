@@ -71,9 +71,10 @@ from .mt35e import (
     write_flash_download,
     write_flash_wma,
 )
-from .backup import make_live_backup
+from .backup import check_backup_target, make_live_backup
 from .compat import check_software_compat
 from .j2534 import discover_j2534_dlls
+from .postcheck import run_post_program_check
 from .power import keep_awake
 from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
 from .transport import AdapterError, TransportError, discover_ports
@@ -1024,6 +1025,15 @@ def cmd_program(args: argparse.Namespace) -> int:
 
                 if not args.skip_live_backup:
                     backup_dir = Path(args.live_backup_dir).expanduser()
+                    try:
+                        check_backup_target(backup_dir)
+                    except FlashError as exc:
+                        print(
+                            f"Ошибка: живой бэкап невозможен: {exc}\n"
+                            "Запись отменена до стирания FLASH.",
+                            file=sys.stderr,
+                        )
+                        return 2
                     log_path = Path(args.log).expanduser() if getattr(args, "log", None) else None
                     print(
                         f"Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт (~10–13 мин) → {backup_dir}",
@@ -1036,7 +1046,9 @@ def cmd_program(args: argparse.Namespace) -> int:
                             out_dir=backup_dir,
                             log_path=log_path,
                             progress=bprog,
+                            step=step,
                             reset_delay_s=args.reset_delay_ms / 1000.0,
+                            settle_delay_s=0.5,
                             adapter_label=s.device.summary(),
                             voltage_mv=mv or None,
                         )
@@ -1076,6 +1088,26 @@ def cmd_program(args: argparse.Namespace) -> int:
                 if prog is not None:
                     prog.finish()
             print(f"[OK] Программирование MT35E завершено: {result.summary()}")
+            if args.post_check:
+                print(
+                    "Пост-проверка после прошивки: fast init → 1A 80/1A 90 → DTC (только чтение)…"
+                )
+                post = run_post_program_check(
+                    s.client,
+                    expected_vin=result.vin,
+                    expected_shopcode=result.shopcode,
+                    expected_prog_date=result.prog_date,
+                    step=step,
+                )
+                print(post.report())
+                if post.ok:
+                    print("[OK] Пост-проверка после прошивки пройдена — выполнено")
+                else:
+                    print(
+                        "[!] Пост-проверка после прошивки требует внимания — см. пункты с ✗.",
+                        file=sys.stderr,
+                    )
+                    return 1
     return 0
 
 
@@ -1290,6 +1322,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение PROGRAM")
     p.add_argument("--allow-low-voltage", action="store_true", help="не блокировать запись при U < 10.5 В")
     p.add_argument("--force-ecu", action="store_true", help="писать, даже если ЭБУ не опознан как MT35E")
+    p.add_argument("--post-check", action="store_true",
+                   help="после записи выполнить быструю проверку 1A 80/90 + DTC (VIN/Shopcode/дата)")
     p.set_defaults(func=cmd_program)
 
     p = sub.add_parser("terminal", help="интерактивный KWP2000-терминал")

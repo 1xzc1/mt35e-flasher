@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,81 @@ from .mt35e import (
 )
 
 ProgressFn = Callable[[int, int], None]
+StepFn = Callable[[str], None]
 IDENTIFIER_IDS = tuple(range(0x80, 0xA0))
+# The live backup is ~0.5 MiB plus JSON; require a safety margin before a
+# 10–13 minute read (portable USB sticks / Program Files may be read-only).
+MIN_BACKUP_FREE_BYTES = 10 * 1024 * 1024
+DEFAULT_BACKUP_SETTLE_DELAY_S = 0.5
+DEFAULT_READ_BLOCK_TIMEOUT_MS = 5000
+
+
+@dataclass(frozen=True)
+class BackupTargetCheck:
+    """Result of checking the backup directory before a long read."""
+
+    path: Path
+    free_bytes: int
+    min_free_bytes: int
+
+    @property
+    def free_mb(self) -> float:
+        return self.free_bytes / (1024 * 1024)
+
+    @property
+    def min_free_mb(self) -> float:
+        return self.min_free_bytes / (1024 * 1024)
+
+    def line(self) -> str:
+        return (
+            f"папка бэкапа {self.path}: запись доступна, свободно "
+            f"{self.free_mb:.1f} МБ (нужно ≥ {self.min_free_mb:.0f} МБ)"
+        )
+
+
+def check_backup_target(
+    out_dir: str | Path,
+    *,
+    min_free_bytes: int = MIN_BACKUP_FREE_BYTES,
+) -> BackupTargetCheck:
+    """Verify the backup directory is writable and has enough free space.
+
+    Creates the directory if needed, probes write permission with a small
+    temporary file (removed immediately) and checks ``shutil.disk_usage``.
+    Raises :class:`FlashError` with an actionable message on any problem.
+    """
+    path = Path(out_dir).expanduser()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise FlashError(f"папка для живого бэкапа {path} недоступна: {exc}") from exc
+    if not path.is_dir():
+        raise FlashError(f"путь для живого бэкапа {path} не является папкой")
+    probe = path / f".mt35e_write_test_{os.getpid()}_{time.time_ns()}.tmp"
+    try:
+        probe.write_bytes(b"probe")
+    except OSError as exc:
+        raise FlashError(
+            f"нет прав на запись в папку живого бэкапа {path}: {exc} "
+            "(запустите из папки с правами записи, например не из Program Files)"
+        ) from exc
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError as exc:
+        raise FlashError(f"не удалось проверить свободное место в {path}: {exc}") from exc
+    if free < min_free_bytes:
+        raise FlashError(
+            f"недостаточно свободного места для живого бэкапа в {path}: "
+            f"свободно {free / (1024 * 1024):.1f} МБ, нужно не менее "
+            f"{min_free_bytes / (1024 * 1024):.0f} МБ — освободите диск или укажите "
+            "другую папку (--live-backup-dir / backups)"
+        )
+    return BackupTargetCheck(path=path, free_bytes=free, min_free_bytes=min_free_bytes)
 
 
 @dataclass(frozen=True)
@@ -114,21 +190,29 @@ def make_live_backup(
     log_path: str | Path | None = None,
     timestamp: str | None = None,
     progress: ProgressFn | None = None,
+    step: StepFn | None = None,
     reset_delay_s: float = 0.8,
+    settle_delay_s: float = DEFAULT_BACKUP_SETTLE_DELAY_S,
+    read_block_timeout_ms: int = DEFAULT_READ_BLOCK_TIMEOUT_MS,
     adapter_label: str = "",
     voltage_mv: int | None = None,
     ident_ids: Iterable[int] = IDENTIFIER_IDS,
 ) -> LiveBackupResult:
     """Read identifiers (1A 80..9F) + full 491520-byte FLASH before erase.
 
-    The backup and JSON are written before the ECU reset; then the ECU is reset
-    (11 01) and K-line fast init is attempted so the following program sequence
-    starts from a clean normal session.  If the backup read fails, no write is
-    allowed to start.
+    Before the long read the backup directory is checked for write permission
+    and free space (at least 10 MiB).  The backup and JSON are written before
+    the ECU reset; then the ECU is reset (11 01), the adapter RX buffer is
+    cleared, K-line fast init is performed and a short settle pause follows
+    (``settle_delay_s``) with a second buffer clear, so the following
+    ``program`` sequence (10 85 -> 27 01/02 -> 31 01) starts from a clean
+    normal session.  If the backup read fails, no write is allowed to start.
     """
     started = time.monotonic()
-    out_dir_p = Path(out_dir).expanduser()
-    out_dir_p.mkdir(parents=True, exist_ok=True)
+    target = check_backup_target(out_dir)
+    out_dir_p = target.path
+    if step is not None:
+        step(target.line())
     ts = timestamp or time.strftime("%Y%m%d-%H%M%S")
     ts_safe = _safe_token(ts) or "now"
 
@@ -136,7 +220,12 @@ def make_live_backup(
     safe_vin = _safe_token(ident.vin) or "ECU"
     backup_path = _unique_path(out_dir_p / f"{safe_vin}_{ts_safe}.bin")
 
-    data = mt35e_read_flash(client, reset=False, progress=progress)
+    data = mt35e_read_flash(
+        client,
+        reset=False,
+        progress=progress,
+        block_timeout_ms=read_block_timeout_ms,
+    )
     img = FirmwareImage(data=data)
     saved = img.write_atomic(backup_path)
     sha256 = img.sha256
@@ -162,16 +251,29 @@ def make_live_backup(
         _write_json(log_ident_json_path, payload)
 
     # Return the ECU to a clean state for the programming sequence.  The
-    # backup is already safely on disk if this fails.
+    # backup is already safely on disk if this fails.  Clearing the adapter RX
+    # buffer before fast init and after a short settle pause guarantees that no
+    # stale bytes from the 10–13 minute read remain when 10 85 starts.
     try:
-        client.request(b"\x11\x01", timeout_ms=5000)
+        resp = client.request(b"\x11\x01", timeout_ms=5000)
+        if not resp or resp[0] != 0x51:
+            raise FlashError(f"11 01: неожиданный ответ {format_hex(resp)}")
         if reset_delay_s > 0:
             time.sleep(reset_delay_s)
+        client.clear_buffers()
         client.start_communication("fast", timeout_ms=6000)
+        if settle_delay_s > 0:
+            time.sleep(settle_delay_s)
+        client.clear_buffers()
     except Exception as exc:  # noqa: BLE001
         raise FlashError(
             f"живой бэкап сохранён ({saved}), но не удалось перезапустить сессию ЭБУ: {exc}"
         ) from exc
+    if step is not None:
+        step(
+            f"Переинициализация после бэкапа (11 01 → fast init → пауза "
+            f"{settle_delay_s:.1f} с) — выполнено"
+        )
 
     return LiveBackupResult(
         backup_path=saved,

@@ -1,0 +1,191 @@
+"""Tests for the post-programming check (1A 80/90 identifiers + DTC)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+from mt35e_flasher.cli import main
+from mt35e_flasher.mt35e import (
+    MT35E_CAL_CHECKSUM_MARKER,
+    MT35E_CAL_CHECKSUM_MARKER_OFFSET,
+    MT35E_PROG_SIZE,
+    identify_ecu,
+    mt35e_fix_calibration_checksum,
+    mt35e_program_flash,
+)
+from mt35e_flasher.postcheck import evaluate_postcheck, run_post_program_check
+from mt35e_flasher.session import open_sim
+from mt35e_flasher.sim import SimulatedMT35EEcu
+
+
+def _prog_image() -> bytes:
+    data = bytearray((i * 7 + 3) & 0xFF for i in range(MT35E_PROG_SIZE))
+    data[:8] = b"POSTCHK1"
+    data[MT35E_CAL_CHECKSUM_MARKER_OFFSET] = MT35E_CAL_CHECKSUM_MARKER
+    return mt35e_fix_calibration_checksum(bytes(data))
+
+
+class PostcheckSimTests(unittest.TestCase):
+    def setUp(self):
+        self.ecu = SimulatedMT35EEcu()
+        self.session = open_sim(ecu=self.ecu)
+
+    def tearDown(self):
+        self.session.close()
+
+    def test_run_check_before_program_reports_dtcs(self):
+        self.ecu.dtcs.clear()
+        steps: list[str] = []
+        res = run_post_program_check(
+            self.session.client,
+            expected_vin="W0L0TEST000000001",
+            expected_shopcode="T123456789",
+            expected_prog_date="2026-12-31",
+            step=steps.append,
+        )
+        self.assertTrue(res.ok, res.report())
+        self.assertTrue(res.dtc_clear)
+        self.assertTrue(res.vin_ok and res.shopcode_ok and res.prog_date_ok)
+        self.assertTrue(any("fast init 81" in s for s in steps), steps)
+        self.assertTrue(any("1A 80 / 1A 90" in s for s in steps), steps)
+        self.assertTrue(any("DTC прочитаны (0)" in s for s in steps), steps)
+        self.assertIn("✓ VIN 1A 90: W0L0TEST000000001", res.report())
+        self.assertIn("✓ VIN 1A 80: W0L0TEST000000001", res.report())
+        self.assertIn("✓ Shopcode 1A 80: T123456789", res.report())
+        self.assertIn("✓ Дата программирования 1A 80: 2026-12-31", res.report())
+        self.assertIn("✓ DTC: кодов неисправностей нет", res.report())
+        self.assertIn("Итог: пост-проверка пройдена", res.report())
+
+    def test_run_check_fails_on_existing_dtcs(self):
+        steps: list[str] = []
+        res = run_post_program_check(
+            self.session.client,
+            expected_vin="W0L0TEST000000001",
+            expected_shopcode="T123456789",
+            expected_prog_date="2026-12-31",
+            step=steps.append,
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(res.vin_ok and res.shopcode_ok and res.prog_date_ok)
+        self.assertFalse(res.dtc_clear)
+        self.assertEqual(len(res.dtcs), 3)
+        report = res.report()
+        self.assertIn("✗ DTC: найдены коды — P0171", report)
+        self.assertIn("P0420", report)
+        self.assertIn("Итог: пост-проверка требует внимания", report)
+        self.assertTrue(any("DTC прочитаны (3)" in s for s in steps), steps)
+
+    def test_check_after_program_sim_passes(self):
+        image = _prog_image()
+        program = mt35e_program_flash(
+            self.session.client,
+            image,
+            vin="W0L0TEST000000001",
+            shopcode="T000000000",
+            prog_date="2026-12-31",
+            reset_delay_s=0.0,
+        )
+        self.assertFalse(self.session.client.comm_active)
+        steps: list[str] = []
+        res = run_post_program_check(
+            self.session.client,
+            expected_vin=program.vin,
+            expected_shopcode=program.shopcode,
+            expected_prog_date=program.prog_date,
+            step=steps.append,
+        )
+        self.assertTrue(res.ok, res.report())
+        self.assertEqual(res.actual_vin_90, "W0L0TEST000000001")
+        self.assertEqual(res.actual_vin_80, "W0L0TEST000000001")
+        self.assertEqual(res.actual_shopcode, "T000000000")
+        self.assertEqual(res.actual_prog_date, "2026-12-31")
+        self.assertTrue(res.dtc_clear)
+        self.assertTrue(self.session.client.comm_active)
+        self.assertTrue(any("fast init 81" in s for s in steps), steps)
+
+    def test_wrong_expected_values_are_reported(self):
+        self.ecu.dtcs.clear()
+        ident = identify_ecu(self.session.client, ids=(0x80, 0x90))
+        res = evaluate_postcheck(
+            ident,
+            [],
+            expected_vin="W0L0OTHER00000002",
+            expected_shopcode="T000000000",
+            expected_prog_date="2026-01-01",
+        )
+        self.assertFalse(res.ok)
+        self.assertFalse(res.vin_ok)
+        self.assertFalse(res.vin_90_ok)
+        self.assertFalse(res.vin_80_ok)
+        self.assertFalse(res.shopcode_ok)
+        self.assertFalse(res.prog_date_ok)
+        text = res.report()
+        self.assertIn("✗ VIN 1A 90", text)
+        self.assertIn("✗ VIN 1A 80", text)
+        self.assertIn("✗ Shopcode 1A 80", text)
+        self.assertIn("✗ Дата программирования 1A 80", text)
+
+    def test_dtc_error_fails_check(self):
+        self.ecu.dtcs.clear()
+        ident = identify_ecu(self.session.client, ids=(0x80, 0x90))
+        res = evaluate_postcheck(
+            ident,
+            [],
+            expected_vin="W0L0TEST000000001",
+            expected_shopcode="T123456789",
+            expected_prog_date="2026-12-31",
+            dtc_error="нет ответа на 18",
+        )
+        self.assertFalse(res.ok)
+        self.assertFalse(res.dtc_clear)
+        self.assertIn("✗ DTC: не удалось прочитать — нет ответа на 18", res.report())
+
+    def test_cli_program_post_check_sim(self):
+        image = _prog_image()
+        with tempfile.TemporaryDirectory() as d:
+            fw = Path(d) / "x0900001.bin"
+            fw.write_bytes(image)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = main(
+                    [
+                        "program", "--sim", str(fw),
+                        "--vin", "W0L0TEST000000001",
+                        "--shopcode", "T000000000",
+                        "--prog-date", "2026-12-31",
+                        "--post-check",
+                    ]
+                )
+        stdout = out.getvalue()
+        self.assertEqual(rc, 0, err.getvalue() + stdout)
+        self.assertIn("Пост-проверка после прошивки", stdout)
+        self.assertIn("✓ VIN 1A 90: W0L0TEST000000001", stdout)
+        self.assertIn("✓ VIN 1A 80: W0L0TEST000000001", stdout)
+        self.assertIn("✓ Shopcode 1A 80: T000000000", stdout)
+        self.assertIn("✓ Дата программирования 1A 80: 2026-12-31", stdout)
+        self.assertIn("✓ DTC: кодов неисправностей нет", stdout)
+        self.assertIn("[OK] Пост-проверка после прошивки пройдена — выполнено", stdout)
+
+    def test_connection_failure_is_reported_not_raised(self):
+        # Force start_communication to fail: the sim ECU answers only target 0x11.
+        session = self.session
+        session.client.target = 0x12
+        res = run_post_program_check(
+            session.client,
+            expected_vin="W0L0TEST000000001",
+            expected_shopcode="T123456789",
+            expected_prog_date="2026-12-31",
+            init_timeout_ms=50,
+        )
+        self.assertFalse(res.ok)
+        self.assertIsNotNone(res.error)
+        self.assertIn("Пост-проверка не выполнена", res.report())
+        self.assertIn("нет связи", res.report())
+
+
+if __name__ == "__main__":
+    unittest.main()

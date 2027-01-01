@@ -562,11 +562,12 @@ def format_program_progress(done: int, total: int, elapsed_s: float) -> str:
     speed = done / elapsed_s if elapsed_s > 0 else 0.0
     eta = (total - done) / speed if speed > 0 and done < total else 0.0
     eta_txt = f"{int(eta) // 60:02d}:{int(eta) % 60:02d}"
+    elapsed_txt = f"{int(elapsed_s) // 60:02d}:{int(elapsed_s) % 60:02d}"
     speed_txt = f"{speed / 1024:.1f} КиБ/с" if speed > 0 else "—"
     size_txt = f"{done / 1024:.1f}/{total / 1024:.1f} КиБ" if total else "0/0 КиБ"
     return (
         f"{pct:5.1f}% · блок {blocks_done}/{MT35E_PROG_BLOCKS} · "
-        f"{size_txt} · {speed_txt} · ETA {eta_txt}"
+        f"{size_txt} · {speed_txt} · прошло {elapsed_txt} · ETA {eta_txt}"
     )
 
 # ---------------------------------------------------------------------------

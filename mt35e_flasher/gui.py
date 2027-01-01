@@ -50,11 +50,12 @@ from .editor import (
     save_fan_profile,
     validate_fan_stages,
 )
-from .backup import make_live_backup
+from .backup import check_backup_target, make_live_backup
 from .compat import check_software_compat
 from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
 from .j2534 import discover_j2534_dlls, is_chipsoft_info
 from .kwp import format_hex
+from .postcheck import PostProgramCheckResult, run_post_program_check
 from .power import keep_awake
 from .live import (
     FAN_STATUS_OFFSET,
@@ -327,6 +328,8 @@ class MT35EApp:
         )
         self.prog_preflight_var = tk.StringVar(value="Проверка готовности не выполнялась.")
         self.prog_ready_var = tk.StringVar(value="Подключитесь к адаптеру/ЭБУ и выполните шаги 1–4.")
+        self._last_program_result: MT35EProgrammingResult | None = None
+        self._postcheck_result: PostProgramCheckResult | None = None
         # Firmware editor tab (systems + fan thresholds, no raw hex)
         self.editor: FirmwareEditor | None = None
         self.editor_file_var = tk.StringVar(value="Файл не открыт")
@@ -1051,6 +1054,13 @@ class MT35EApp:
         )
         self.prog_result_text.grid(row=1, column=0, sticky="nsew")
         self.prog_result_text.configure(state="disabled")
+        self.btn_postcheck = ttk.Button(
+            result_box,
+            text="Проверить после записи (1A 80/90 + DTC)",
+            command=self._do_postcheck,
+            state="disabled",
+        )
+        self.btn_postcheck.grid(row=2, column=0, sticky="w", pady=(4, 0))
         self._set_text(
             self.prog_steps_text,
             "Шаги прошивки появятся здесь после нажатия «Прошить MT35E…».",
@@ -1527,6 +1537,12 @@ class MT35EApp:
             cb.configure(state=check_state)
         self.btn_prog_browse.configure(state="normal" if idle else "disabled")
         self.btn_prog_image_check.configure(state="normal" if idle else "disabled")
+        post_state = (
+            "normal"
+            if (connected and idle and self._last_program_result is not None)
+            else "disabled"
+        )
+        self.btn_postcheck.configure(state=post_state)
         self._refresh_program_state()
 
     def _select_initial_tab(self) -> None:
@@ -1671,6 +1687,8 @@ class MT35EApp:
         self._update_experimental_tab_visibility()
         self._preflight_report = None
         self._preflight_image_path = ""
+        self._last_program_result = None
+        self._postcheck_result = None
         self.prog_preflight_var.set("Режим изменён — выполните «Проверить готовность» заново.")
         self._update_actions()
 
@@ -1787,7 +1805,9 @@ class MT35EApp:
                     self.q.put(("mt35e_read_progress", done, total, now - started))
 
             with keep_awake():
-                data = mt35e_read_flash(session.client, progress=prog_cb)
+                data = mt35e_read_flash(
+                    session.client, progress=prog_cb, block_timeout_ms=5000
+                )
                 img = FirmwareImage(data=data)
                 saved = img.write_atomic(out)
             report = inspect_image_file(saved)
@@ -2179,9 +2199,17 @@ class MT35EApp:
             f"Дата    : {prog_date or 'сегодня'}",
         ]
         if real:
+            try:
+                target = check_backup_target(Path("backups"))
+            except FlashError as exc:
+                messagebox.showerror("Живой бэкап невозможен", str(exc))
+                self._append_log(f"Прошивка отменена: {exc}")
+                return
             plan_lines += [
                 "",
                 "!!! РЕАЛЬНЫЙ ЭБУ: стирание FLASH и запись 491 520 байт. Ориентировочно 9–12 минут.",
+                "Перед стиранием — живой бэкап 491 520 байт (~10–13 мин) и JSON идентификаторов.",
+                f"Папка бэкапа: {target.line()}.",
                 "Не выключайте зажигание, питание и USB до завершения записи.",
             ]
             answer = simpledialog.askstring(
@@ -2203,6 +2231,37 @@ class MT35EApp:
                 return
         self._start_program_worker(session, img, vin, shopcode, prog_date, real)
 
+    def _do_postcheck(self) -> None:
+        """Quick post-programming check: 1A 80/90 identifiers + DTC (read-only)."""
+        session = self._require_session()
+        if session is None or self.busy:
+            return
+        res = self._last_program_result
+        if res is None:
+            messagebox.showwarning(
+                "Нет данных прошивки",
+                "Сначала выполните прошивку MT35E — пост-проверка сверяет VIN, Shopcode и дату "
+                "с последней записью.",
+            )
+            return
+        self.progress_text_var.set("Пост-проверка: fast init → 1A 80/90 → DTC…")
+        self._append_log(
+            "Пост-проверка после прошивки: fast init 81 → 1A 80/1A 90 → DTC (только чтение); "
+            f"ожидается VIN {res.vin}, shopcode {res.shopcode}, дата {res.prog_date}."
+        )
+
+        def work() -> PostProgramCheckResult:
+            with keep_awake():
+                return run_post_program_check(
+                    session.client,
+                    expected_vin=res.vin,
+                    expected_shopcode=res.shopcode,
+                    expected_prog_date=res.prog_date,
+                    step=lambda message: self.q.put(("prog_step", message)),
+                )
+
+        self._spawn("postcheck", work)
+
     def _start_program_worker(
         self,
         session: EcuSession,
@@ -2212,6 +2271,8 @@ class MT35EApp:
         prog_date: str | None,
         real: bool,
     ) -> None:
+        self._last_program_result = None
+        self._postcheck_result = None
         self._set_text(self.prog_steps_text, "Запуск мастера прошивки…")
         self._set_text(
             self.prog_result_text,
@@ -2243,10 +2304,13 @@ class MT35EApp:
                         )
                     self.q.put(("prog_step", "Повторная проверка ЭБУ, ПО и питания перед записью — выполнено"))
 
+                    target = check_backup_target(Path("backups"))
+                    self.q.put(("prog_info", f"Проверка папки бэкапа: {target.line()}"))
                     self.q.put(
                         (
                             "prog_info",
-                            "Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт (~10–13 мин)…",
+                            "Живой бэкап ЭБУ перед стиранием: читаю 491 520 байт (~10–13 мин, "
+                            "в индикаторе — «прошло» и ETA)…",
                         )
                     )
                     bstart = time.monotonic()
@@ -2258,12 +2322,17 @@ class MT35EApp:
                             blast["last"] = now
                             self.q.put(("backup_progress", done, total, now - bstart))
 
+                    def bstep(message: str) -> None:
+                        self.q.put(("prog_step", message))
+
                     backup = make_live_backup(
                         session.client,
                         out_dir=Path("backups"),
                         log_path=self.log_path,
                         progress=bprog,
+                        step=bstep,
                         reset_delay_s=0.8 if not session.simulated else 0.0,
+                        settle_delay_s=0.5 if not session.simulated else 0.0,
                         adapter_label=session.device.summary(),
                         voltage_mv=mv or None,
                     )
@@ -3698,14 +3767,21 @@ class MT35EApp:
                 f"КС {res.checksum:04X} (ЭБУ подтвердил {res.ecu_checksum:04X}), "
                 f"время {res.elapsed_s:.1f} с, VIN {res.vin}, shopcode {res.shopcode}, дата {res.prog_date}"
             )
+            self._last_program_result = res
+            self._postcheck_result = None
             if self.mode_var.get() == "real":
                 post = (
-                    "Дальше: выключите зажигание на 30–60 с, включите, прочитайте DTC "
+                    "Дальше: нажмите «Проверить после записи (1A 80/90 + DTC)» — блок должен "
+                    "выйти на связь в штатном режиме, VIN/Shopcode/дата — совпасть, DTC — быть пустым. "
+                    "Затем выключите зажигание на 30–60 с, включите, проверьте DTC "
                     "(не должно быть P0400/P1405/P0136/P0141/P0420) и снимите Live-лог "
                     "(ECT, raw[19], байт 58)."
                 )
             else:
-                post = "Симулятор: реальный ЭБУ не изменялся."
+                post = (
+                    "Симулятор: реальный ЭБУ не изменялся. Можно нажать «Проверить после записи "
+                    "(1A 80/90 + DTC)» для проверки сценария пост-проверки."
+                )
             self._set_text(self.prog_result_text, summary + "\n\n" + post)
             self._append_text(self.prog_steps_text, summary)
             self._append_log(summary)
@@ -3720,6 +3796,41 @@ class MT35EApp:
             self._update_actions()
             self._scroll_wizard_to_bottom()
             messagebox.showinfo("Прошивка MT35E завершена", summary + "\n\n" + post)
+            return
+        elif name == "postcheck":
+            self.busy = False
+            self.busy_name = ""
+            rep = result if isinstance(result, PostProgramCheckResult) else None
+            self._update_actions()
+            if rep is None:
+                self._append_log(f"Пост-проверка: неожиданный результат: {result!r}")
+                return
+            self._postcheck_result = rep
+            report = rep.report()
+            self._append_text(
+                self.prog_result_text,
+                "\n\nПост-проверка после прошивки (1A 80/90 + DTC):\n" + report,
+            )
+            self._append_text(
+                self.prog_steps_text,
+                "\n" + "\n".join("  " + line for line in rep.lines()),
+            )
+            if rep.ok:
+                self._append_log(
+                    "[OK] Пост-проверка после прошивки: пройдена — ЭБУ на связи, "
+                    "VIN/Shopcode/дата совпадают, DTC нет — выполнено"
+                )
+                self.progress_text_var.set("Пост-проверка пройдена")
+                self._scroll_wizard_to_bottom()
+                messagebox.showinfo("Пост-проверка пройдена", report)
+            else:
+                self._append_log(
+                    "WARNING: Пост-проверка после прошивки требует внимания: "
+                    + " | ".join(rep.lines())
+                )
+                self.progress_text_var.set("Пост-проверка: есть замечания")
+                self._scroll_wizard_to_bottom()
+                messagebox.showwarning("Пост-проверка: есть замечания", report)
             return
         elif name == "write":
             self.busy = False
@@ -3806,6 +3917,14 @@ class MT35EApp:
             self._update_actions()
             self._append_log(f"ОШИБКА (mt35e_read): {message}")
             messagebox.showerror("Ошибка чтения FLASH MT35E", message)
+            return
+        if name == "postcheck":
+            self.busy = False
+            self.busy_name = ""
+            self.progress_text_var.set("Ошибка пост-проверки — подробности в журнале")
+            self._update_actions()
+            self._append_log(f"ОШИБКА (postcheck): {message}")
+            messagebox.showerror("Ошибка пост-проверки", message)
             return
         if name == "read_shopcode":
             try:

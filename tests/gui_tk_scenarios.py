@@ -393,6 +393,30 @@ def scenario_wizard() -> None:
         assert "проверку готовности заново" in app.prog_preflight_var.get()
         assert not app.prog_check_vars["risk"].get()
 
+        # Post-programming check button: 1A 80/1A 90 + DTC (read-only).
+        assert str(app.btn_postcheck.cget("state")) == "normal", app.btn_postcheck.cget("state")
+        showinfo.reset_mock()
+        app._do_postcheck()
+        _pump(
+            app,
+            lambda: not app.busy
+            and "Пост-проверка после прошивки (1A 80/90 + DTC):" in app.prog_result_text.get("1.0", "end"),
+            timeout=15.0,
+        )
+        post_text = app.prog_result_text.get("1.0", "end")
+        assert "✓ VIN 1A 90: W0L0TEST000000001" in post_text, post_text
+        assert "✓ VIN 1A 80: W0L0TEST000000001" in post_text, post_text
+        assert "✓ Shopcode 1A 80: T123456789" in post_text, post_text
+        assert "✓ Дата программирования 1A 80:" in post_text, post_text
+        assert "✓ DTC: кодов неисправностей нет" in post_text, post_text
+        assert "Итог: пост-проверка пройдена" in post_text, post_text
+        post_steps = app.prog_steps_text.get("1.0", "end")
+        assert "Пост-проверка: fast init 81 — выполнено" in post_steps, post_steps
+        assert "Пост-проверка после прошивки: пройдена" in app.log_text.get("1.0", "end")
+        assert showinfo.called, "post-check success message expected"
+        assert "Пост-проверка пройдена" in app.progress_text_var.get(), app.progress_text_var.get()
+        assert not showerror.called, showerror.call_args
+
         # Editing the image path after preflight invalidates readiness.
         app.image_path_var.set(str(STOCK) + ".other")
         app.root.update()

@@ -211,6 +211,14 @@ class KwpClient:
                 if payload:
                     return payload
 
+    def clear_buffers(self) -> None:
+        """Drop stale adapter RX bytes (safe no-op if the driver does not support it)."""
+        with self._io_lock:
+            try:
+                self.device.clear_rx(self.channel)
+            except Exception:  # noqa: BLE001
+                pass
+
     def send_raw(
         self,
         payload: bytes,

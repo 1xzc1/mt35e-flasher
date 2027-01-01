@@ -268,6 +268,15 @@ class SimulatedMT35EEcu:
             self.routine_08_attempts += 1
             if self.routine_08_attempts < 3:
                 return self._neg(0x31, 0x21)  # busyRepeatRequest twice, then OK
+            # The real ECU commits 3B 90/98/99 identifiers during 31 08 and
+            # clears stored DTCs on a successful reprogramming.
+            if self.prog_vin and len(self.prog_vin) == 17:
+                self.vin = bytes(self.prog_vin)
+            if self.prog_shopcode and len(self.prog_shopcode) == 10:
+                self.shopcode = bytes(self.prog_shopcode)
+            if self.prog_date and len(self.prog_date) == 4:
+                self.prog_date_bcd = bytes(self.prog_date[1:4])
+            self.dtcs.clear()
             return bytes([0x71, 0x08])
         return self._neg(0x31, 0x12)
 

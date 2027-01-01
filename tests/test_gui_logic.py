@@ -460,14 +460,19 @@ class ProgramReadinessTests(unittest.TestCase):
         line = format_program_progress(0, MT35E_PROG_SIZE, 0.0)
         self.assertIn("0.0%", line)
         self.assertIn(f"блок 0/{MT35E_PROG_BLOCKS}", line)
+        self.assertIn("прошло 00:00", line)
         self.assertIn("ETA 00:00", line)
         line = format_program_progress(250, MT35E_PROG_SIZE, 1.0)
         self.assertIn(f"блок 1/{MT35E_PROG_BLOCKS}", line)
         self.assertIn("КиБ/с", line)
+        self.assertIn("прошло 00:01", line)
+        self.assertIn("ETA ", line)
         line = format_program_progress(MT35E_PROG_SIZE, MT35E_PROG_SIZE, 580.0)
         self.assertIn("100.0%", line)
         self.assertIn(f"блок {MT35E_PROG_BLOCKS}/{MT35E_PROG_BLOCKS}", line)
+        self.assertIn("прошло 09:40", line)
         self.assertIn("ETA 00:00", line)
+        self.assertLess(line.index("прошло"), line.index("ETA"))
 
 
 class ChecksumFixFileTests(unittest.TestCase):
