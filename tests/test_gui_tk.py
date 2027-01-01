@@ -74,6 +74,9 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_donation_dialog_and_link(self):
         self._run_scenario("donate")
 
+    def test_j2534_adapter_selection(self):
+        self._run_scenario("j2534")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ from .mt35e import (
     write_flash_download,
     write_flash_wma,
 )
+from .j2534 import discover_j2534_dlls
 from .session import EcuSession, check_battery, open_j2534, open_native, open_sim, resolve_transport
 from .transport import AdapterError, TransportError, discover_ports
 
@@ -188,9 +189,14 @@ def add_conn_args(p: argparse.ArgumentParser) -> None:
         "--transport",
         choices=("auto", "native", "j2534"),
         default="auto",
-        help="auto: J2534 DLL на Windows (если установлена), иначе нативный USB CDC; native: USB CDC; j2534: DLL",
+        help="auto: CHIPSOFT J2534 DLL на Windows (если установлена), иначе нативный USB CDC; "
+        "native: USB CDC; j2534: любая J2534-1 DLL (CHIPSOFT или --dll/единственная установленная)",
     )
-    g.add_argument("--dll", metavar="FILE", help="путь к J2534 DLL (по умолчанию — поиск CHIPSOFT DLL в реестре Windows)")
+    g.add_argument(
+        "--dll",
+        metavar="FILE",
+        help="путь к J2534-1 DLL (по умолчанию — CHIPSOFT, либо единственная установленная J2534 DLL)",
+    )
     g.add_argument("--port", help="COM-порт или /dev/cu.usbmodem* для нативного режима (по умолчанию — автопоиск)")
     g.add_argument("--baud", type=parse_int, default=MT35E_KLINE_BAUD, help="скорость K-line (по умолчанию 10400)")
     g.add_argument("--init", choices=("fast", "five", "none"), default="fast", help="тип инициализации K-line")
@@ -311,15 +317,29 @@ def cmd_ports(args: argparse.Namespace) -> int:
             import serial  # noqa: F401
         except ImportError:
             print("Установлен ли pyserial?  python -m pip install pyserial")
-        print("Подключите адаптер CHIPSOFT J2534 Pro по USB и проверьте, что он в режиме J2534.")
-        return 1
-    print("Найденные порты ( * — CHIPSOFT J2534, VID 0483:PID 5740):")
-    for p in ports:
-        extra = f"  [VID {p.vid:04x}:PID {p.pid:04x}]" if p.vid is not None else ""
-        print(f"  {p.label()}{extra}")
-    if not any(p.is_chipsoft for p in ports):
-        print("\nCHIPSOFT-адаптер не опознан автоматически. Если это он, укажите его порт через --port.")
-    return 0
+        print("Подключите CHIPSOFT (USB CDC) или J2534-адаптер и проверьте питание/зажигание.")
+    else:
+        print("Найденные порты ( * — CHIPSOFT J2534, VID 0483:PID 5740):")
+        for p in ports:
+            extra = f"  [VID {p.vid:04x}:PID {p.pid:04x}]" if p.vid is not None else ""
+            print(f"  {p.label()}{extra}")
+        if not any(p.is_chipsoft for p in ports):
+            print("\nCHIPSOFT-адаптер не опознан автоматически. Если это он, укажите его порт через --port.")
+    try:
+        dlls = discover_j2534_dlls()
+    except Exception:  # noqa: BLE001
+        dlls = []
+    if dlls:
+        print("\nУстановленные J2534 DLL (Windows):")
+        for info in dlls:
+            print(f"  {info.label()}")
+        print(
+            "  Использование: --transport j2534 [--dll PATH]; CHIPSOFT выбирается автоматически, "
+            "единственная установленная DLL — тоже."
+        )
+    else:
+        print("\nJ2534 DLL в реестре Windows не найдены (или это не Windows).")
+    return 0 if (ports or dlls) else 1
 
 
 def _connect_for_info(args: argparse.Namespace) -> int:
@@ -1044,7 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="КОМАНДА")
 
-    p = sub.add_parser("ports", help="список последовательных портов и поиск CHIPSOFT")
+    p = sub.add_parser("ports", help="список COM-портов, CHIPSOFT и установленных J2534 DLL")
     p.set_defaults(func=cmd_ports, log=None, verbose=0)
 
     p = sub.add_parser("gui", help="запустить графический интерфейс (Tkinter)")

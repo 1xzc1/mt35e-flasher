@@ -44,6 +44,7 @@ from .editor import (
     load_image_bytes,
 )
 from .donation import DONATION_PLATFORM, DONATION_TEXT, get_donation_url
+from .j2534 import discover_j2534_dlls
 from .kwp import format_hex
 from .live import (
     LIVE_CHANNELS,
@@ -102,6 +103,9 @@ def _valid_shopcode_text(value: object) -> str | None:
 
 
 MONO_FONT = ("Menlo" if sys.platform == "darwin" else "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono", 11)
+
+J2534_AUTO_LABEL = "Авто: CHIPSOFT J2534 → COM-порт"
+J2534_NATIVE_LABEL = "COM-порт (нативный USB, без J2534)"
 
 
 if tk is not None:
@@ -216,7 +220,7 @@ class MT35EApp:
     def __init__(self, *, sim: bool = False, port: str | None = None, initial_tab: str | None = None) -> None:
         self.root = tk.Tk()
         self._initial_tab = initial_tab
-        self.root.title("MT35E Flasher — CHIPSOFT J2534 Pro / K-line")
+        self.root.title("MT35E Flasher — K-line / CHIPSOFT J2534 / J2534-1")
         self.root.geometry("1080x820")
         self.root.minsize(1000, 680)
         self.q: "queue.Queue[tuple]" = queue.Queue()
@@ -245,6 +249,8 @@ class MT35EApp:
         # --- variables ----------------------------------------------------
         self.mode_var = tk.StringVar(value="sim" if sim else "real")
         self.port_var = tk.StringVar(value=port or "")
+        self.j2534_var = tk.StringVar(value=J2534_AUTO_LABEL)
+        self._j2534_choices: dict[str, str] = {}
         self.conn_status_var = tk.StringVar(value="Адаптер не подключён")
         self.ecu_status_var = tk.StringVar(value="ЭБУ: нет связи")
         self.voltage_var = tk.StringVar(value="Питание: —")
@@ -365,7 +371,7 @@ class MT35EApp:
         self.root.bind_all("<MouseWheel>", self._on_wizard_wheel, add="+")
         self.root.bind_all("<Button-4>", self._on_wizard_wheel, add="+")
         self.root.bind_all("<Button-5>", self._on_wizard_wheel, add="+")
-        self._append_log("MT35E Flasher готов. Подключите адаптер CHIPSOFT J2534 Pro и нажмите «Подключиться».")
+        self._append_log("MT35E Flasher готов. Подключите CHIPSOFT или другой J2534-1 адаптер (Windows) / COM-порт и нажмите «Подключиться».")
         if self.log_path:
             self._append_log(f"Лог-файл: {self.log_path}")
         if self._shopcode_source:
@@ -441,7 +447,7 @@ class MT35EApp:
         ttk.Label(header, text="MT35E Flasher", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
             header,
-            text="Opel Meriva A · Delphi/ACDelco MT35E 2.1 · K-line ISO 14230 · адаптер CHIPSOFT J2534 Pro",
+            text="Opel Meriva A · Delphi/ACDelco MT35E 2.1 · K-line ISO 14230 · CHIPSOFT J2534 / J2534-1 / COM",
             style="Subtitle.TLabel",
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
         ttk.Label(header, text="v0.1 · экспериментальный инструмент", style="Subtitle.TLabel").grid(
@@ -481,6 +487,9 @@ class MT35EApp:
         ttk.Label(conn, textvariable=self.ecu_status_var).grid(
             row=1, column=6, columnspan=2, sticky="e", pady=(7, 0)
         )
+        ttk.Label(conn, text="J2534 DLL:").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.j2534_combo = ttk.Combobox(conn, textvariable=self.j2534_var, state="readonly")
+        self.j2534_combo.grid(row=2, column=2, columnspan=6, sticky="ew", pady=(6, 0))
 
         # Notebook
         nb = ttk.Notebook(root)
@@ -1306,6 +1315,7 @@ class MT35EApp:
         self.disconnect_btn.configure(state="normal" if (connected and idle) else "disabled")
         sim = self.mode_var.get() == "sim"
         self.port_combo.configure(state="readonly" if (idle and not connected and not sim) else "disabled")
+        self.j2534_combo.configure(state="readonly" if (idle and not connected and not sim) else "disabled")
         self.refresh_btn.configure(state="normal" if (idle and not connected and not sim) else "disabled")
         rb_state = "normal" if (idle and not connected) else "disabled"
         self.rb_real.configure(state=rb_state)
@@ -1448,6 +1458,23 @@ class MT35EApp:
             self.port_var.set(values[0])
         elif not values:
             self.port_var.set("")
+        try:
+            infos = discover_j2534_dlls()
+        except Exception:  # noqa: BLE001
+            infos = []
+        labels = [J2534_AUTO_LABEL, J2534_NATIVE_LABEL]
+        choices: dict[str, str] = {}
+        for info in infos:
+            vendor = f" ({info.vendor})" if info.vendor else ""
+            label = f"J2534: {info.name}{vendor} — {Path(info.library).name}"
+            while label in choices:
+                label += " *"
+            choices[label] = info.library
+            labels.append(label)
+        self._j2534_choices = choices
+        self.j2534_combo.configure(values=labels)
+        if self.j2534_var.get() not in labels:
+            self.j2534_var.set(J2534_AUTO_LABEL)
         self._update_actions()
 
     def _on_mode_change(self) -> None:
@@ -2026,14 +2053,34 @@ class MT35EApp:
     # ------------------------------------------------------------------
     # Connect / disconnect
     # ------------------------------------------------------------------
+    def _selected_j2534(self) -> tuple[str, str | None]:
+        """Return (mode, dll_path): auto / native / dll."""
+        choice = self.j2534_var.get()
+        if choice == J2534_NATIVE_LABEL:
+            return "native", None
+        dll_path = self._j2534_choices.get(choice)
+        if dll_path:
+            return "dll", dll_path
+        return "auto", None
+
     def _on_connect(self) -> None:
         if self.session is not None or self.busy:
             return
         sim = self.mode_var.get() == "sim"
-        use_j2534 = (not sim) and resolve_transport("auto") == "j2534"
+        if sim:
+            j_mode, dll_path = "auto", None
+            use_j2534 = False
+        else:
+            j_mode, dll_path = self._selected_j2534()
+            if j_mode == "native":
+                use_j2534 = False
+            elif j_mode == "dll":
+                use_j2534 = True
+            else:
+                use_j2534 = resolve_transport("auto") == "j2534"
         port = self.port_var.get().strip() or None
         if not sim and not use_j2534 and not port:
-            messagebox.showwarning("Порт не выбран", "Выберите порт CHIPSOFT адаптера (кнопка ⟳ обновляет список).")
+            messagebox.showwarning("Порт не выбран", "Выберите порт CHIPSOFT/COM-адаптера (кнопка ⟳ обновляет список).")
             return
         self.conn_status_var.set("Подключение…")
         self.ecu_status_var.set("ЭБУ: инициализация K-line…")
@@ -2045,9 +2092,9 @@ class MT35EApp:
                 return open_sim()
             if use_j2534:
                 try:
-                    return open_j2534()
+                    return open_j2534(dll_path)
                 except Exception as exc:  # noqa: BLE001
-                    if not port:
+                    if j_mode != "auto" or not port:
                         raise
                     logging.getLogger("mt35e.gui").warning(
                         "J2534 DLL не сработала (%s) — пробую нативный USB-порт %s", exc, port

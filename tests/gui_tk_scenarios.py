@@ -559,6 +559,39 @@ def scenario_donate() -> None:
         _close_app(app, patches)
 
 
+def scenario_j2534_select() -> None:
+    app, patches, mocks = _open_app(sim=False)
+    try:
+        assert hasattr(app, "j2534_combo")
+        assert app.j2534_var.get() == "Авто: CHIPSOFT J2534 → COM-порт"
+        assert app._selected_j2534() == ("auto", None)
+        vals = list(app.j2534_combo.cget("values"))
+        assert "COM-порт (нативный USB, без J2534)" in vals, vals
+        from mt35e_flasher.j2534 import J2534DllInfo
+
+        fake = [
+            J2534DllInfo("Tactrix OpenPort 2.0", "/fake/tactrix/openport.dll", "Tactrix"),
+            J2534DllInfo("CHIPSOFT J2534", "/fake/chipsoft/j2534_interface.dll", "CHIPSOFT"),
+        ]
+        with mock.patch("mt35e_flasher.gui.discover_j2534_dlls", return_value=fake):
+            app._refresh_ports()
+        app.root.update()
+        vals = list(app.j2534_combo.cget("values"))
+        tactrix_label = next(v for v in vals if "Tactrix" in v)
+        chip_label = next(v for v in vals if v.startswith("J2534:") and "CHIPSOFT" in v)
+        assert "/fake" not in tactrix_label, tactrix_label
+        app.j2534_var.set(tactrix_label)
+        assert app._selected_j2534() == ("dll", "/fake/tactrix/openport.dll")
+        app.j2534_var.set(chip_label)
+        assert app._selected_j2534() == ("dll", "/fake/chipsoft/j2534_interface.dll")
+        app.j2534_var.set("COM-порт (нативный USB, без J2534)")
+        assert app._selected_j2534() == ("native", None)
+        app.j2534_var.set("Авто: CHIPSOFT J2534 → COM-порт")
+        assert app._selected_j2534() == ("auto", None)
+    finally:
+        _close_app(app, patches)
+
+
 _SCENARIOS = {
     "real": scenario_real,
     "sim": scenario_sim,
@@ -567,6 +600,7 @@ _SCENARIOS = {
     "openfix": scenario_openfix,
     "editor": scenario_editor,
     "donate": scenario_donate,
+    "j2534": scenario_j2534_select,
 }
 
 

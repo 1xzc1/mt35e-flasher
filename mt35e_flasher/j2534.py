@@ -1,8 +1,8 @@
 """Optional SAE J2534-1 (PassThru) DLL transport.
 
-On Windows the official CHIPSOFT J2534 driver can be used instead of the
-native USB CDC protocol.  This is an optional fallback: the native transport
-works on all platforms without any DLL.
+On Windows any installed J2534-1 DLL can be used (CHIPSOFT is selected by
+default when present; other adapters are selectable by DLL path or via the
+GUI list).  The native CHIPSOFT USB CDC transport works without any DLL.
 """
 
 from __future__ import annotations
@@ -191,7 +191,7 @@ def discover_j2534_dlls() -> list[J2534DllInfo]:
                     )
         finally:
             key.Close()
-    return out
+    return sorted(out, key=lambda x: (x.name.lower(), x.library.lower()))
 
 
 def find_chipsoft_j2534_dll() -> J2534DllInfo | None:
@@ -200,6 +200,42 @@ def find_chipsoft_j2534_dll() -> J2534DllInfo | None:
         if "chipsoft" in blob or "чипсофт" in blob:
             return info
     return None
+
+
+_UNSET = object()
+
+
+def pick_j2534_dll(
+    dll_path: str | None = None,
+    *,
+    dlls: object = _UNSET,
+    chipsoft: object = _UNSET,
+    exists=os.path.exists,
+) -> str:
+    """Choose a J2534 DLL: explicit path → CHIPSOFT → single installed DLL."""
+    if dll_path:
+        if not exists(dll_path):
+            raise TransportError(f"J2534 DLL не найдена: {dll_path}")
+        return os.path.abspath(dll_path)
+    if dlls is _UNSET:
+        dlls = discover_j2534_dlls()
+    if chipsoft is _UNSET:
+        chipsoft = find_chipsoft_j2534_dll()
+    if chipsoft is not None and exists(chipsoft.library):  # type: ignore[union-attr]
+        return chipsoft.library  # type: ignore[union-attr]
+    usable = [x for x in dlls if exists(x.library)]  # type: ignore[union-attr]
+    if len(usable) == 1:
+        return usable[0].library
+    if usable:
+        listing = "\n  ".join(x.label() for x in usable)
+        raise TransportError(
+            "Найдено несколько J2534 DLL — выберите адаптер в GUI или укажите --dll:\n  " + listing
+        )
+    raise TransportError(
+        "J2534 DLL не найдена. Установите драйвер CHIPSOFT J2534 или другой J2534-1 адаптер "
+        "(например, Tactrix OpenPort, Scanmatik) и укажите DLL в GUI или через --dll путь_к_dll; "
+        "также можно использовать нативный USB-режим CHIPSOFT (--transport native)."
+    )
 
 
 class J2534DllDevice:
@@ -215,7 +251,12 @@ class J2534DllDevice:
         except OSError as exc:
             raise TransportError(f"Не удалось загрузить J2534 DLL {self._dll_path}: {exc}") from exc
         self._lib = lib
-        self._bind(lib)
+        try:
+            self._bind(lib)
+        except AttributeError as exc:
+            raise TransportError(
+                f"{self._dll_path}: не J2534-1 DLL или неполная реализация PassThru API ({exc})"
+            ) from exc
         self._device_id = c_ulong(0)
         name_arg = device_name.encode() if device_name else None
         ret = lib.PassThruOpen(ctypes.c_char_p(name_arg) if name_arg else None, ctypes.byref(self._device_id))
@@ -228,25 +269,7 @@ class J2534DllDevice:
 
     @staticmethod
     def _resolve_dll(dll_path: str | None) -> str:
-        if dll_path:
-            if not os.path.exists(dll_path):
-                raise TransportError(f"J2534 DLL не найдена: {dll_path}")
-            return os.path.abspath(dll_path)
-        info = find_chipsoft_j2534_dll()
-        if info is not None and os.path.exists(info.library):
-            return info.library
-        found = discover_j2534_dlls()
-        if found:
-            listing = "\n  ".join(x.label() for x in found)
-            raise TransportError(
-                "CHIPSOFT J2534 DLL не найдена в реестре Windows. Установленные J2534 библиотеки:\n  "
-                + listing
-                + "\nУкажите нужную явно: --dll \"C:\\...\\j2534_interface.dll\""
-            )
-        raise TransportError(
-            "J2534 DLL не найдена. Установите драйвер CHIPSOFT J2534 или укажите --dll путь_к_dll; "
-            "также можно использовать нативный USB-режим (--transport native)."
-        )
+        return pick_j2534_dll(dll_path)
 
     @staticmethod
     def _bind(lib: object) -> None:

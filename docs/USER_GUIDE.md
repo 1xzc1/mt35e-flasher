@@ -66,6 +66,28 @@ python -m mt35e_flasher gui --sim      # GUI с симулятором
 
 ---
 
+## 3.1. Другие J2534-1 адаптеры
+
+CHIPSOFT J2534 Pro — основной и единственный проверенный на реальном MT35E адаптер, но транспорт
+`j2534.py` использует стандартный SAE J2534-1 PassThru API, поэтому можно выбрать другой
+J2534-1 DLL (при наличии драйвера и регистрации в реестре Windows `PassThruSupport.04.04`).
+
+- В GUI: блок «Адаптер» → список **«J2534 DLL»**:
+  «Авто: CHIPSOFT J2534 → COM-порт» (по умолчанию), «COM-порт (нативный USB, без J2534)» и
+  найденные J2534 DLL (`J2534: <Name> (<Vendor>) — <dll>`). Выбор применяется при подключении;
+  для выбранной DLL используется `open_j2534(dll_path)`. Кнопка ⟳ пересканирует COM-порты и DLL.
+- В CLI: `python -m mt35e_flasher ports` показывает COM-порты и установленные J2534 DLL;
+  `--transport j2534 --dll "C:\Program Files\...\adapter.dll"` — явный выбор DLL.
+  Без `--dll`: CHIPSOFT, либо единственная установленная J2534 DLL (при нескольких — ошибка со
+  списком).
+- Требования: 32-битная J2534-1 DLL (Windows-сборка на 32-битном Python 3.10.11; 64-битная не
+  загрузится), ISO 14230 K-line 10 400 бод, `FAST_INIT` ioctl (или `--init five`), `PASS`-фильтр;
+  `P1_MAX` и `READ_VBATT` желательны, но не обязательны (ошибка `SET_CONFIG` игнорируется с
+  предупреждением; без `READ_VBATT` GUI pre-flight не сможет подтвердить напряжение).
+- Непроверенные адаптеры (Tactrix OpenPort 2.0, Scanmatik, XHorse/Mini VCI и др.) сначала
+  проверяйте только чтением (`info`, `ident`, `live`) на зажигании ON; запись — только после
+  успешного чтения и стабильного питания. На реальном ЭБУ MT35E проверен только CHIPSOFT.
+
 ## 4. Быстрый старт (CLI)
 
 ```bash
@@ -190,7 +212,7 @@ python -m mt35e_flasher program ФАЙЛ.bin --transport native --port COM3 \
 `python -m mt35e_flasher checksum FILE --fix -o FIXED.bin` — до отправки каких-либо K-line
 запросов. Это защищает ЭБУ от записи образа, который заведомо вызовет ошибку КС и limp mode.
 
-На реальном ЭБУ `program` пока **не запускался** — проверен на симуляторе и в тестах (178/178).
+На реальном ЭБУ `program` пока **не запускался** — проверен на симуляторе и в тестах (185/185).
 Чтение (`read-mt35e`) на реальном ЭБУ проверено 31.12.2026 (см. §7.8).
 
 ---
@@ -623,7 +645,7 @@ mt35e_flasher/
   gui_logic.py   GUI-независимая логика: ImageReport, pre-flight, terminal_guard, КС-фикс, авто-shopcode
   editor.py      мини-редактор MT35E 2.1: системы EGR/E2, пороги вентилятора, сохранение с пересчётом КС
   sim.py         виртуальный адаптер и демо-ЭБУ
-tests/           178 тестов (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
+tests/           185 тестов (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
 docs/            USER_GUIDE.md, CHECKSUM.md, GUI_IMPROVEMENTS.md, OBD_READ_RESEARCH.md, gui_flash.jpg
 incoming/        дампы, кэш SPS, логи (в .gitignore)
 ```
@@ -631,13 +653,13 @@ incoming/        дампы, кэш SPS, логи (в .gitignore)
 Запуск тестов:
 
 ```bash
-python -m unittest discover -s tests    # 178 теста, железо не требуется
+python -m unittest discover -s tests    # 185 теста, железо не требуется
 ```
 
 Tk-сценарии (`tests/test_gui_tk.py` → `tests/gui_tk_scenarios.py`) запускаются в отдельных
 процессах (по одному Tk-root на процесс) и автоматически пропускаются, если Tk/дисплей недоступен.
 
-Проверено: macOS — 178/178 OK (включая Live данные); Windows 32-bit Python 3.10.11 — ранее `Ran 94 tests — OK (skipped=2)`
+Проверено: macOS — 185/185 OK (включая Live данные); Windows 32-bit Python 3.10.11 — ранее `Ran 94 tests — OK (skipped=2)`
 (пропущены только 2 теста J2534-заглушки, которой нужна POSIX `.so`; оба Tk-сценария прошли),
 затем `test_mt35e_read` — 9/9 OK; новые тесты КС на Windows ещё не прогонялись.
 
