@@ -1746,6 +1746,10 @@ class MT35EApp:
             self._append_log(
                 f"K-line ISO 14230 запущен. Key bytes: {format_hex(s.client.last_key_bytes or b'') or '—'}"
             )
+            self._append_log(
+                "Сессия удерживается автоматически (TesterPresent 3E в простое); "
+                "если ЭБУ всё же сбросил связь по S2, безопасный запрос сам переоткроет её (81)."
+            )
             self.progress_text_var.set("Подключено")
             self.live_status_var.set("Подключено; нажмите «Запустить Live данные» (21 01, только чтение).")
             self.busy = False

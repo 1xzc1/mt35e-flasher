@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import struct
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -150,6 +151,7 @@ class ChipSoftDevice:
         self._aux_pin = 0
         self._read_slice_ms = 100
         self._closed = False
+        self._io_lock = threading.RLock()
         self._open(check_firmware)
 
     # -- low level ---------------------------------------------------------
@@ -205,35 +207,38 @@ class ChipSoftDevice:
 
     def request(self, command: int, payload: bytes = b"", timeout: float = BASE_TIMEOUT) -> bytes:
         """Send one command frame and return the reply payload."""
-        what = f"команда {command:#06x}"
-        wire_log.debug("TX %#06x len=%d  %s", command, len(payload), payload.hex(" "))
-        try:
-            self.port.write(frame(command, payload))
-        except TransportError:
-            raise
-        except Exception as exc:
-            raise TransportError(f"Ошибка записи в порт адаптера: {exc}") from exc
-        deadline = time.monotonic() + timeout
-        header = self._read_exact(8, deadline, what)
-        code, length, status, got_sum = struct.unpack("<HHHH", header)
-        body = self._read_exact(length, deadline, what) if length else b""
-        wire_log.debug("RX %#06x len=%d status=%#06x  %s", code, length, status, body.hex(" "))
-        if code != command:
+        with self._io_lock:
+            what = f"команда {command:#06x}"
+            wire_log.debug("TX %#06x len=%d  %s", command, len(payload), payload.hex(" "))
             try:
-                self.port.discard_input()
-            except Exception:
-                pass
-            raise TransportError(
-                f"{what}: ответ на чужую команду {code:#06x} — сбросьте адаптер (переподключите USB)",
-                code=c.J2534_ERR_FAILED,
-            )
-        if status != 0:
-            raise AdapterError(status, what)
-        if checksum16(body) != got_sum:
-            raise TransportError(f"{what}: неверная контрольная сумма ответа адаптера", code=c.J2534_ERR_FAILED)
-        if not reply_len_ok(command, body):
-            raise AdapterError(c.STATUS_BAD_LENGTH, what)
-        return body
+                self.port.write(frame(command, payload))
+            except TransportError:
+                raise
+            except Exception as exc:
+                raise TransportError(f"Ошибка записи в порт адаптера: {exc}") from exc
+            deadline = time.monotonic() + timeout
+            header = self._read_exact(8, deadline, what)
+            code, length, status, got_sum = struct.unpack("<HHHH", header)
+            body = self._read_exact(length, deadline, what) if length else b""
+            wire_log.debug("RX %#06x len=%d status=%#06x  %s", code, length, status, body.hex(" "))
+            if code != command:
+                try:
+                    self.port.discard_input()
+                except Exception:
+                    pass
+                raise TransportError(
+                    f"{what}: ответ на чужую команду {code:#06x} — сбросьте адаптер (переподключите USB)",
+                    code=c.J2534_ERR_FAILED,
+                )
+            if status != 0:
+                raise AdapterError(status, what)
+            if checksum16(body) != got_sum:
+                raise TransportError(
+                    f"{what}: неверная контрольная сумма ответа адаптера", code=c.J2534_ERR_FAILED
+                )
+            if not reply_len_ok(command, body):
+                raise AdapterError(c.STATUS_BAD_LENGTH, what)
+            return body
 
     def close(self) -> None:
         if self._closed:

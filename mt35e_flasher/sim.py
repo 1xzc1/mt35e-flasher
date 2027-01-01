@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import random
 import struct
+import time
 from collections import deque
 
 from . import constants as c
@@ -69,11 +70,18 @@ def build_sim_live_frame(
 class SimulatedMT35EEcu:
     """A small KWP2000 server that answers like an MT35E-ish demo ECU."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, s2_timeout_s: float | None = None, s2_silent: bool = False) -> None:
         self.flash = build_demo_flash()
         self.vin = b"W0L0TEST000000001"
         self.dtcs: list[tuple[int, int]] = [(0x0171, 0x2F), (0x0300, 0x24), (0x0420, 0x08)]
         self.comm_started = False
+        # Optional S2 idle-timeout model (disabled by default so legacy tests
+        # behave as before).  When the tester is silent longer than S2, the
+        # ECU leaves the diagnostic session: it either answers with NRC 0x22
+        # or (like a real ECU in normal communication) stays silent.
+        self.s2_timeout_s = s2_timeout_s
+        self.s2_silent = s2_silent
+        self.last_request_at: float | None = None
         self.session = 0x81
         self.upload: dict[str, int] | None = None
         self.download: dict | None = None
@@ -124,6 +132,8 @@ class SimulatedMT35EEcu:
         if target != 0x11:
             return None
         reply = self._handle(payload)
+        if reply is None:
+            return None
         return encode_kline(reply, target=source, source=0x11)
 
     def five_baud_init(self, address: int) -> bytes | None:
@@ -139,17 +149,32 @@ class SimulatedMT35EEcu:
         if target != 0x11:
             return None
         reply = self._handle(payload)
+        if reply is None:
+            return None
         return encode_kline(reply, target=source, source=0x11)
 
     def _neg(self, sid: int, nrc: int) -> bytes:
         return bytes([0x7F, sid & 0xFF, nrc & 0xFF])
 
-    def _handle(self, payload: bytes) -> bytes:
+    def _handle(self, payload: bytes) -> bytes | None:
+        now = time.monotonic()
+        if (
+            self.comm_started
+            and self.s2_timeout_s is not None
+            and self.last_request_at is not None
+            and now - self.last_request_at > self.s2_timeout_s
+        ):
+            self.comm_started = False
+            self.session = 0x81
+            self.upload = None
+            self.download = None
         self.requests_seen.append(bytes(payload))
         if not payload:
             return self._neg(0, 0x10)
         sid = payload[0]
         if sid != 0x81 and not self.comm_started:
+            if self.s2_silent:
+                return None
             return self._neg(sid, 0x22)
         handler = {
             0x81: self._start_comm,
@@ -175,22 +200,27 @@ class SimulatedMT35EEcu:
         if handler is None:
             return self._neg(sid, 0x11)
         try:
-            return handler(payload)
+            reply = handler(payload)
         except (ValueError, struct.error):
             return self._neg(sid, 0x31)
         except KeyError:
             return self._neg(sid, 0x31)
+        if self.comm_started:
+            self.last_request_at = now
+        return reply
 
     # -- service handlers --------------------------------------------------
     def _start_comm(self, payload: bytes) -> bytes:
         self.comm_started = True
         self.session = 0x81
+        self.last_request_at = time.monotonic()
         # Note: the real ECU retains the security state across 82 + fast init
         # (SPS calls 31 08 after 82 + fast init without a second 27 02 sequence).
         return bytes([0xC1, 0x8F, 0x3A])
 
     def _stop_comm(self, payload: bytes) -> bytes:
         self.comm_started = False
+        self.last_request_at = None
         return bytes([0xC2])
 
     # -- real MT35E programming services ----------------------------------
@@ -269,6 +299,7 @@ class SimulatedMT35EEcu:
         if len(payload) != 2 or payload[1] != 0x01:
             return self._neg(0x11, 0x12)
         self.comm_started = False
+        self.last_request_at = None
         self.session = 0x81
         self.upload = None
         self.download = None
@@ -529,6 +560,7 @@ class VirtualChipSoftAdapter:
             self.ecu_rx.setdefault(proto, deque())
             self.filters[proto] = {}
             self.ecu.comm_started = False
+            self.ecu.last_request_at = None
             self.ecu.upload = None
             self.ecu.download = None
             return b""

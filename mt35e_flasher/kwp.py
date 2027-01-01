@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Iterable, Sequence
@@ -126,6 +127,14 @@ def format_hex(data: bytes, sep: str = " ") -> str:
     return sep.join(f"{b:02X}" for b in data)
 
 
+# Stand-alone diagnostic requests that are safe to repeat after the ECU has
+# silently left the KWP2000 session (S2 timeout, e.g. after an idle pause).
+# Programming/security/transfer services are intentionally NOT listed here:
+# re-initialising the K-line in the middle of a flashing sequence would lose
+# the security state and abort the transfer.
+RECOVERABLE_REQUEST_SIDS = frozenset({0x10, 0x18, 0x1A, 0x21, 0x23, 0x3E})
+
+
 class KwpClient:
     """KWP2000 client on an already connected K-line channel."""
 
@@ -148,6 +157,30 @@ class KwpClient:
         # GM SPS/Tech2 always sends requests with format byte 0x80 followed by
         # a separate length byte.  Programming routines enable this flag.
         self.long_format = False
+        # Serialises all K-line traffic (keepalive thread + UI/CLI requests).
+        self._io_lock = threading.RLock()
+        self._last_activity = time.monotonic()
+        self._recovering = False
+        # When True (normal diagnostic session), a lost/expired session is
+        # transparently re-opened with StartCommunication (81) and the safe
+        # diagnostic request is retried once.  Programming disables this.
+        self.auto_recover = False
+        self.recover_timeout_ms = 6000
+        # Client-side knowledge whether a diagnostic session is believed open.
+        # 82 (StopCommunication) and 11 01 (ECU reset) close it; 81/10 open it.
+        self.comm_active = False
+
+    @property
+    def io_lock(self) -> threading.RLock:
+        """Lock protecting device I/O; keepalive acquires it non-blockingly."""
+        return self._io_lock
+
+    @property
+    def idle_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self._last_activity)
+
+    def _touch(self) -> None:
+        self._last_activity = time.monotonic()
 
     # -- low-level I/O -----------------------------------------------------
     def _decode_message(self, msg: Message) -> bytes | None:
@@ -187,18 +220,23 @@ class KwpClient:
         clear_rx: bool = True,
     ) -> bytes | None:
         """Send one KWP2000 request and return the raw response payload."""
-        timeout = self.timeout_ms if timeout_ms is None else timeout_ms
-        data = encode_kline(payload, self.target, self.source, force_long=self.long_format)
-        log.info("TX  -> %s", format_hex(payload))
-        if clear_rx:
+        with self._io_lock:
+            timeout = self.timeout_ms if timeout_ms is None else timeout_ms
+            data = encode_kline(payload, self.target, self.source, force_long=self.long_format)
+            log.info("TX  -> %s", format_hex(payload))
+            self._touch()
             try:
-                self.device.clear_rx(self.channel)
-            except Exception:
-                pass
-        self.device.write(self.channel, data, timeout_ms=min(timeout, 2000))
-        if not expect_response:
-            return None
-        return self._read_payload(timeout)
+                if clear_rx:
+                    try:
+                        self.device.clear_rx(self.channel)
+                    except Exception:
+                        pass
+                self.device.write(self.channel, data, timeout_ms=min(timeout, 2000))
+                if not expect_response:
+                    return None
+                return self._read_payload(timeout)
+            finally:
+                self._touch()
 
     def _raise_negative(self, resp: bytes) -> None:
         sid = resp[1] if len(resp) > 1 else 0
@@ -207,8 +245,20 @@ class KwpClient:
         log.info("NEG [%#04x] %#04x %s", sid, nrc, name)
         raise NegativeResponseError(sid, nrc, resp)
 
-    def request(self, payload: bytes, *, timeout_ms: int | None = None, busy_retries: int = 2) -> bytes:
-        """Send a request, handle negative responses / response-pending, verify SID."""
+    def _should_recover(self, payload: bytes, exc: Exception, allow_recover: bool) -> bool:
+        if not allow_recover or self._recovering or not self.auto_recover:
+            return False
+        if not payload or payload[0] not in RECOVERABLE_REQUEST_SIDS:
+            return False
+        if isinstance(exc, NegativeResponseError):
+            # 0x22 = conditionsNotCorrect / requestSequenceError: the ECU is
+            # no longer in a diagnostic session and wants StartCommunication.
+            return exc.nrc == 0x22
+        return isinstance(exc, NoResponseError)
+
+    def _request_locked(
+        self, payload: bytes, *, timeout_ms: int | None, busy_retries: int
+    ) -> bytes:
         timeout = self.timeout_ms if timeout_ms is None else timeout_ms
         for attempt in range(busy_retries + 1):
             resp = self.send_raw(payload, timeout_ms=timeout)
@@ -238,8 +288,56 @@ class KwpClient:
                         f"неожиданный положительный ответ {resp[0]:#04x}, ожидался {expected:#04x}",
                         resp,
                     )
+                sid = payload[0]
+                if sid == 0x82 or (sid == 0x11 and len(payload) > 1 and payload[1] == 0x01):
+                    self.comm_active = False
+                elif sid == 0x10:
+                    self.comm_active = True
+                self._touch()
                 return resp
         raise KwpError("не удалось выполнить запрос после повторов")
+
+    def request(
+        self,
+        payload: bytes,
+        *,
+        timeout_ms: int | None = None,
+        busy_retries: int = 2,
+        _allow_recover: bool = True,
+    ) -> bytes:
+        """Send a request, handle negative responses / response-pending, verify SID.
+
+        If ``auto_recover`` is enabled and a safe diagnostic request gets no
+        reply (or NRC 0x22 after an idle pause), StartCommunication (81 fast
+        init) is sent again and the request is repeated once.
+        """
+        with self._io_lock:
+            try:
+                return self._request_locked(
+                    payload, timeout_ms=timeout_ms, busy_retries=busy_retries
+                )
+            except (NoResponseError, NegativeResponseError) as exc:
+                if not self._should_recover(payload, exc, _allow_recover):
+                    raise
+                log.warning(
+                    "K-line: %s — переинициализация (StartCommunication 81) и повтор %s",
+                    exc,
+                    format_hex(payload),
+                )
+                self._recovering = True
+                try:
+                    self.start_communication("fast", timeout_ms=self.recover_timeout_ms)
+                except Exception as rec_exc:  # noqa: BLE001
+                    log.warning("K-line: переинициализация не удалась: %s", rec_exc)
+                    raise exc from rec_exc
+                finally:
+                    self._recovering = False
+                return self.request(
+                    payload,
+                    timeout_ms=timeout_ms,
+                    busy_retries=busy_retries,
+                    _allow_recover=False,
+                )
 
     # -- K-line initialisation --------------------------------------------
     def start_communication(
@@ -250,42 +348,54 @@ class KwpClient:
         timeout_ms: int = 6000,
     ) -> bytes:
         """Start KWP2000 communication (StartCommunication, SID 0x81)."""
-        req = b"\x81"
-        if method == "fast":
-            msg_data = encode_kline(req, self.target, self.source)
-            log.info("FAST INIT -> %s", format_hex(req))
-            try:
-                reply_msg = self.device.fast_init(self.channel, msg_data, timeout_ms)
-            except TransportError as exc:
-                if exc.is_no_response():
-                    raise NoResponseError(req, timeout_ms) from exc
-                raise
-            payload = self._decode_message(reply_msg)
-            if payload is None:
-                raise KwpProtocolError("адаптер вернул пустой/некорректный ответ на fast init")
-        elif method == "five":
-            log.info("5-BAUD INIT -> addr %#04x", five_baud_address)
-            try:
-                keys = self.device.five_baud_init(self.channel, five_baud_address, timeout_ms)
-            except TransportError as exc:
-                if exc.is_no_response():
-                    raise NoResponseError(req, timeout_ms) from exc
-                raise
-            log.info("5-BAUD key bytes: %s", format_hex(keys))
-            payload = self.request(req, timeout_ms=timeout_ms)
-        elif method == "none":
-            self.initialized = True
-            return b""
-        else:
-            raise ValueError(f"unknown init method: {method!r}")
+        with self._io_lock:
+            req = b"\x81"
+            if method == "fast":
+                msg_data = encode_kline(req, self.target, self.source)
+                log.info("FAST INIT -> %s", format_hex(req))
+                self._touch()
+                try:
+                    reply_msg = self.device.fast_init(self.channel, msg_data, timeout_ms)
+                except TransportError as exc:
+                    if exc.is_no_response():
+                        raise NoResponseError(req, timeout_ms) from exc
+                    raise
+                finally:
+                    self._touch()
+                payload = self._decode_message(reply_msg)
+                if payload is None:
+                    raise KwpProtocolError("адаптер вернул пустой/некорректный ответ на fast init")
+            elif method == "five":
+                log.info("5-BAUD INIT -> addr %#04x", five_baud_address)
+                self._touch()
+                try:
+                    keys = self.device.five_baud_init(self.channel, five_baud_address, timeout_ms)
+                except TransportError as exc:
+                    if exc.is_no_response():
+                        raise NoResponseError(req, timeout_ms) from exc
+                    raise
+                finally:
+                    self._touch()
+                log.info("5-BAUD key bytes: %s", format_hex(keys))
+                payload = self.request(req, timeout_ms=timeout_ms)
+            elif method == "none":
+                self.initialized = True
+                self.comm_active = False
+                return b""
+            else:
+                raise ValueError(f"unknown init method: {method!r}")
 
-        if payload[0] == 0x7F:
-            self._raise_negative(payload)
-        if payload[0] != 0xC1:
-            raise KwpProtocolError(f"StartCommunication: неожиданный ответ {format_hex(payload)}", payload)
-        self.last_key_bytes = payload[1:3] if len(payload) >= 3 else None
-        self.initialized = True
-        return payload
+            if payload[0] == 0x7F:
+                self._raise_negative(payload)
+            if payload[0] != 0xC1:
+                raise KwpProtocolError(
+                    f"StartCommunication: неожиданный ответ {format_hex(payload)}", payload
+                )
+            self.last_key_bytes = payload[1:3] if len(payload) >= 3 else None
+            self.initialized = True
+            self.comm_active = True
+            self._touch()
+            return payload
 
     def tester_present(self) -> bytes:
         try:

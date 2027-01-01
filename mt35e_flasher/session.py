@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import constants as c
@@ -19,6 +20,10 @@ from .transport import SerialBytePort, TransportError, pick_port
 log = logging.getLogger("mt35e.session")
 
 
+DEFAULT_KEEPALIVE_INTERVAL_S = 1.5
+DEFAULT_KEEPALIVE_TIMEOUT_MS = 1000
+
+
 @dataclass
 class EcuSession:
     device: Any
@@ -27,8 +32,64 @@ class EcuSession:
     port_name: str
     simulated: bool = False
     adapter: object | None = None
+    keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S
+    keepalive_timeout_ms: int = DEFAULT_KEEPALIVE_TIMEOUT_MS
+    _keepalive_stop: threading.Event = field(
+        default_factory=threading.Event, init=False, repr=False
+    )
+    _keepalive_thread: threading.Thread | None = field(default=None, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.keepalive_interval_s and self.keepalive_interval_s > 0:
+            self._keepalive_thread = threading.Thread(
+                target=self._keepalive_loop,
+                name="mt35e-keepalive",
+                daemon=True,
+            )
+            self._keepalive_thread.start()
+
+    def _keepalive_loop(self) -> None:
+        """Send TesterPresent (3E) while idle so the ECU does not drop the session (S2)."""
+        interval = self.keepalive_interval_s
+        client = self.client
+        while not self._keepalive_stop.wait(interval):
+            if self._closed or not client.comm_active:
+                continue
+            lock = client.io_lock
+            if not lock.acquire(blocking=False):
+                continue  # a request is in flight — it already keeps the session alive
+            try:
+                if self._closed or not client.comm_active:
+                    continue
+                if client.idle_seconds < interval * 0.8:
+                    continue
+                resp = client.send_raw(b"\x3e", timeout_ms=self.keepalive_timeout_ms)
+                if resp is None:
+                    log.warning(
+                        "TesterPresent (keepalive): ЭБУ не ответил — связь потеряна; "
+                        "следующий запрос заново откроет сессию (StartCommunication 81)"
+                    )
+                    client.comm_active = False
+                elif resp[:1] != b"\x7e":
+                    log.warning(
+                        "TesterPresent (keepalive): неожиданный ответ %s — сессия будет переоткрыта",
+                        resp.hex(" ").upper(),
+                    )
+                    client.comm_active = False
+                else:
+                    log.debug("TesterPresent (keepalive): OK")
+            except Exception as exc:  # noqa: BLE001
+                log.debug("TesterPresent (keepalive): ошибка %s", exc)
+            finally:
+                lock.release()
 
     def close(self) -> None:
+        self._closed = True
+        self._keepalive_stop.set()
+        thread = self._keepalive_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
         try:
             self.device.disconnect(self.channel)
         except Exception:
@@ -74,6 +135,8 @@ def _prepare_klink_channel(
     init_timeout_ms: int = 6000,
     request_timeout_ms: int = 1500,
     p1_max: int = 40,
+    keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
+    auto_recover: bool | None = None,
 ) -> EcuSession:
     flags = c.ISO9141_K_LINE_ONLY if k_line_only else 0
     channel = device.connect(c.PROTO_ISO14230, flags, baud)
@@ -85,8 +148,18 @@ def _prepare_klink_channel(
             log.warning("Не удалось применить P1_MAX=%d: %s", p1_max, exc)
         device.pass_all(channel)
         client = KwpClient(device, channel, target=target, source=source, timeout_ms=request_timeout_ms)
+        if auto_recover is None:
+            auto_recover = init != "none"
+        client.auto_recover = auto_recover
+        client.recover_timeout_ms = init_timeout_ms
         client.start_communication(init, five_baud_address=five_baud_address, timeout_ms=init_timeout_ms)
-        return EcuSession(device=device, client=client, channel=channel, port_name="")
+        return EcuSession(
+            device=device,
+            client=client,
+            channel=channel,
+            port_name="",
+            keepalive_interval_s=keepalive_interval_s,
+        )
     except Exception:
         try:
             device.disconnect(channel)
@@ -124,6 +197,8 @@ def open_native(
     serial_baud: int = 115_200,
     check_firmware: bool = True,
     p1_max: int = 40,
+    keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
+    auto_recover: bool | None = None,
 ) -> EcuSession:
     """Open a real CHIPSOFT adapter over USB CDC and start KWP2000 on K-line."""
     port_name = pick_port(port)
@@ -155,6 +230,8 @@ def open_native(
             init_timeout_ms=init_timeout_ms,
             request_timeout_ms=request_timeout_ms,
             p1_max=p1_max,
+            keepalive_interval_s=keepalive_interval_s,
+            auto_recover=auto_recover,
         )
         session.port_name = port_name
         return session
@@ -178,6 +255,8 @@ def open_j2534(
     init_timeout_ms: int = 6000,
     request_timeout_ms: int = 1500,
     p1_max: int = 40,
+    keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
+    auto_recover: bool | None = None,
 ) -> EcuSession:
     """Open a CHIPSOFT (or compatible) J2534 DLL on Windows and start KWP2000."""
     log.info("Открываю J2534 DLL ...")
@@ -200,6 +279,8 @@ def open_j2534(
             init_timeout_ms=init_timeout_ms,
             request_timeout_ms=request_timeout_ms,
             p1_max=p1_max,
+            keepalive_interval_s=keepalive_interval_s,
+            auto_recover=auto_recover,
         )
         session.port_name = getattr(device, "_dll_path", str(dll_path or "J2534 DLL"))
         return session
@@ -219,6 +300,8 @@ def open_sim(
     p1_max: int = 40,
     ecu: SimulatedMT35EEcu | None = None,
     battery_mv: int = 13800,
+    keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
+    auto_recover: bool | None = None,
 ) -> EcuSession:
     """Open the built-in simulator (no hardware, no pyserial required)."""
     port, adapter = simulated_port_with_ecu(ecu or SimulatedMT35EEcu(), battery_mv=battery_mv)
@@ -234,6 +317,8 @@ def open_sim(
         init_timeout_ms=3000,
         request_timeout_ms=request_timeout_ms,
         p1_max=p1_max,
+        keepalive_interval_s=keepalive_interval_s,
+        auto_recover=auto_recover,
     )
     session.port_name = "sim"
     session.simulated = True

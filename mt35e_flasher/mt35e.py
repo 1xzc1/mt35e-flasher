@@ -623,12 +623,19 @@ def mt35e_program_flash(
 
     expected_checksum = mt35e_image_checksum(data)
     old_long = client.long_format
+    old_auto_recover = client.auto_recover
     client.long_format = True
+    # Allow the safe automatic re-open only for the very first 10 85 request
+    # (in case the diagnostic session expired while idle).  Once the
+    # programming session starts, a silent re-init would lose the security
+    # state and is never acceptable, so recovery is disabled below.
+    client.auto_recover = True
     started = time.monotonic()
     try:
         # 1. Extended diagnostic session (the real ECU rejects 0x89; SPS uses 0x85).
         resp = client.request(b"\x10\x85", timeout_ms=step_timeout_ms)
         _check_session_response(resp, 0x85, "StartDiagnosticSession 10 85")
+        client.auto_recover = False
         _prog_step(step, "Сессия 10 85 — выполнено")
 
         # 2. Security access: seed 1E 31 -> key 4B F8.
@@ -792,6 +799,7 @@ def mt35e_program_flash(
             prog_date=date_text,
         )
     finally:
+        client.auto_recover = old_auto_recover
         client.long_format = old_long
 
 
