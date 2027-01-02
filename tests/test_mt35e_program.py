@@ -16,6 +16,7 @@ from mt35e_flasher.mt35e import (
     MT35E_PROG_SIZE,
     FlashError,
     mt35e_bcd_date,
+    mt35e_finish_programming,
     mt35e_fix_calibration_checksum,
     mt35e_image_checksum,
     mt35e_program_flash,
@@ -23,7 +24,7 @@ from mt35e_flasher.mt35e import (
     mt35e_unlock,
 )
 from mt35e_flasher.session import open_sim
-from mt35e_flasher.sim import SIM_PROG_SEED, SimulatedMT35EEcu
+from mt35e_flasher.sim import SIM_PROG_KEY, SIM_PROG_SEED, SimulatedMT35EEcu
 
 
 def build_prog_image() -> bytes:
@@ -89,6 +90,32 @@ class OtherSeedEcu(SimulatedMT35EEcu):
         return super()._security_access(payload)
 
 
+class ReauthDelayOnceEcu(SimulatedMT35EEcu):
+    """Real-ECU behaviour: first 27 02 after the resets gets NRC 0x37."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.resets = 0
+        self.reauth_delay_errors = 0
+
+    def _ecu_reset(self, payload: bytes) -> bytes:
+        reply = super()._ecu_reset(payload)
+        self.resets += 1
+        return reply
+
+    def _security_access(self, payload: bytes) -> bytes:
+        if (
+            self.resets >= 2
+            and len(payload) == 4
+            and payload[1] == 0x02
+            and payload[2:] == SIM_PROG_KEY
+            and self.reauth_delay_errors == 0
+        ):
+            self.reauth_delay_errors += 1
+            return self._neg(0x27, 0x37)
+        return super()._security_access(payload)
+
+
 class BadChecksumEcu(SimulatedMT35EEcu):
     def _start_routine(self, payload: bytes) -> bytes:
         if len(payload) >= 2 and payload[1] == 0x02:
@@ -141,6 +168,7 @@ class MT35EProgramSimTests(unittest.TestCase):
             step=steps.append,
             progress=lambda done, total: progress.append((done, total)),
             reset_delay_s=0.0,
+            reauth_delay_s=0.0,
         )
         # Simulator state
         self.assertEqual(bytes(self.ecu.prog_region), image)
@@ -204,7 +232,7 @@ class MT35EProgramSimTests(unittest.TestCase):
     def test_program_reads_vin_from_ecu_sim(self):
         image = build_prog_image()
         result = mt35e_program_flash(
-            self.s.client, image, prog_date="2026-12-31", reset_delay_s=0.0
+            self.s.client, image, prog_date="2026-12-31", reset_delay_s=0.0, reauth_delay_s=0.0
         )
         self.assertEqual(result.vin, "W0L0TEST000000001")
         self.assertEqual(self.ecu.prog_vin, b"W0L0TEST000000001")
@@ -220,8 +248,80 @@ class MT35EProgramSimTests(unittest.TestCase):
                 vin="W0L0TEST000000001",
                 prog_date="2026-12-31",
                 reset_delay_s=0.0,
+                reauth_delay_s=0.0,
             )
         self.assertIn("контрольная сумма не совпала", str(cm.exception))
+
+    def test_program_retries_reauth_after_nrc_37_sim(self):
+        self.s.close()
+        self.ecu = ReauthDelayOnceEcu()
+        self.s = open_sim(ecu=self.ecu)
+        steps: list[str] = []
+        result = mt35e_program_flash(
+            self.s.client,
+            build_prog_image(),
+            vin="W0L0TEST000000001",
+            shopcode="T000000000",
+            prog_date="2026-12-31",
+            step=steps.append,
+            reset_delay_s=0.0,
+            reauth_delay_s=0.01,
+        )
+        self.assertEqual(result.bytes_written, MT35E_PROG_SIZE)
+        self.assertEqual(self.ecu.reauth_delay_errors, 1)
+        self.assertEqual(self.ecu.requests_seen.count(b"\x27\x02\x4B\xF8"), 3)
+        self.assertTrue(any("NRC 0x37" in s for s in steps))
+        self.assertTrue(any("Fast Init перед повтором SecurityAccess" in s for s in steps))
+
+    def test_finish_programming_sim_completes_only_tail(self):
+        steps: list[str] = []
+        result = mt35e_finish_programming(
+            self.s.client,
+            vin="W0L0TEST000000001",
+            shopcode="T000000000",
+            prog_date="2026-12-31",
+            step=steps.append,
+            reset_delay_s=0.0,
+            reauth_delay_s=0.0,
+        )
+        self.assertEqual(result.vin, "W0L0TEST000000001")
+        self.assertEqual(result.prog_date, "2026-12-31")
+        self.assertEqual(self.ecu.prog_vin, b"W0L0TEST000000001")
+        self.assertEqual(self.ecu.prog_shopcode, b"T000000000")
+        self.assertEqual(self.ecu.prog_date, bytes([0x20, 0x26, 0x12, 0x31]))
+        self.assertEqual(self.ecu.routine_08_attempts, 3)
+        self.assertIn("Сброс ЭБУ 11 01 перед завершением — выполнено", steps)
+        self.assertIn("Рутина 31 08 — выполнено", steps)
+        reqs = self.ecu.requests_seen
+        self.assertNotIn(b"\x31\x01", reqs)
+        self.assertFalse(any(r.startswith(b"\x36") for r in reqs))
+        self.assertFalse(any(r.startswith(b"\x34") for r in reqs))
+        self.assertIn(b"\x3B\x90W0L0TEST000000001", reqs)
+        self.assertIn(b"\x3B\x98T000000000", reqs)
+        self.assertIn(b"\x3B\x99\x20\x26\x12\x31", reqs)
+
+    def test_finish_cli_sim_postcheck(self):
+        rc, out, err = run_cli(
+            "finish", "--sim",
+            "--vin", "W0L0TEST000000001",
+            "--shopcode", "T000000000",
+            "--prog-date", "2026-12-31",
+            "--post-check",
+            "--baseline-dtc", "P0171,P0300,P0420",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[OK] Завершение программирования MT35E — выполнено", out)
+        self.assertIn("✓ DTC: новых кодов нет; остались прежние", out)
+        self.assertIn("[OK] Пост-проверка пройдена — выполнено", out)
+
+    def test_finish_real_blocks_default_shopcode_before_connecting(self):
+        rc, _out, err = run_cli(
+            "finish", "--yes", "--prog-date", "2026-12-31"
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("Shopcode", err)
+        self.assertIn("T000000000", err)
+        self.assertNotIn("Ошибка связи", err)
 
     def test_program_bad_size_rejected(self):
         with self.assertRaises(FlashError) as cm:

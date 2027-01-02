@@ -123,6 +123,30 @@ def decode_dtc_code(code: int) -> str:
     return f"{system}{first_digit}{rest:03X}"
 
 
+def parse_dtc_code(text: str) -> int:
+    """Parse a DTC code like ``P0170`` (or ``0x0170``) into its 16-bit value."""
+    s = text.strip().upper().replace(" ", "")
+    if not s:
+        raise ValueError("пустой код DTC")
+    if s.startswith("0X"):
+        try:
+            code = int(s, 16)
+        except ValueError as exc:
+            raise ValueError(f"некорректный код DTC: {text!r}") from exc
+        if not 0 <= code <= 0xFFFF:
+            raise ValueError(f"код DTC вне диапазона 16 бит: {text!r}")
+        return code
+    if len(s) != 5 or s[0] not in "PCBU" or s[1] not in "0123":
+        raise ValueError(f"некорректный код DTC: {text!r} (ожидается P0170/C1234/B0001/U0100)")
+    try:
+        rest = int(s[2:], 16)
+    except ValueError as exc:
+        raise ValueError(f"некорректный код DTC: {text!r}") from exc
+    if rest > 0xFFF:
+        raise ValueError(f"код DTC вне диапазона: {text!r}")
+    return ("PCBU".index(s[0]) << 14) | (int(s[1]) << 12) | rest
+
+
 def format_hex(data: bytes, sep: str = " ") -> str:
     return sep.join(f"{b:02X}" for b in data)
 

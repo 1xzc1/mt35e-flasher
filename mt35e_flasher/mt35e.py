@@ -71,6 +71,10 @@ MT35E_PROG_SEED = 0x1E31            # seed observed on the real ECU (27 01)
 MT35E_PROG_KEY = bytes((0x4B, 0xF8))  # 27 02 key accepted by the real ECU
 MT35E_SECURITY_ALGO = 0x0C          # SPS script "27 0c": algorithm selector 0x0C
 MT35E_SECURITY_CONST = 0x82E9       # constant of algorithm 0x0C (see mt35e_security_key)
+# Minimum pause after the 11 01 reset before the repeated 27 01/02 sequence.
+# Verified on the real ECU (02.01.2027): a 27 02 sent ~1 s after the reset is
+# rejected with NRC 0x37 (requiredTimeDelayNotExpired); SPS waits before it.
+MT35E_SECURITY_DELAY_S = 10.5
 MT35E_DEFAULT_SHOPCODE = b"T000000000"  # written by SPS via 3B 98 (VIT2 shopcode)
 # Internal calibration checksum verified by the ECU application:
 # field at OBD-image offset 0x70000 = OBD address 0xA78000 = TriCore 0xA0078000.
@@ -649,6 +653,261 @@ class MT35EProgrammingResult:
         )
 
 
+@dataclass
+class MT35EFinishResult:
+    elapsed_s: float
+    vin: str
+    shopcode: str
+    prog_date: str
+
+    def summary(self) -> str:
+        return (
+            f"VIN {self.vin}, shopcode {self.shopcode}, "
+            f"дата программирования {self.prog_date}, время {self.elapsed_s:.1f} с"
+        )
+
+
+def _normalize_mt35e_program_fields(
+    vin: str | None,
+    shopcode: bytes | str,
+    prog_date: date | datetime | str | bytes | None,
+    *,
+    client: KwpClient | None = None,
+) -> tuple[str, bytes, str, bytes, bytes, str]:
+    if vin is None:
+        if client is None:
+            raise FlashError("VIN не указан")
+        vin_text = read_ecu_vin(client)
+    else:
+        vin_text = str(vin).strip()
+    try:
+        vin_bytes = vin_text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise FlashError("VIN должен быть ASCII") from exc
+    if len(vin_bytes) != 17:
+        raise FlashError(f"VIN должен быть длиной 17 символов, получено {len(vin_bytes)}")
+    if isinstance(shopcode, str):
+        shop_text = shopcode
+        shop_bytes = shopcode.encode("ascii")
+    else:
+        shop_bytes = bytes(shopcode)
+        shop_text = shop_bytes.decode("ascii", "replace")
+    if len(shop_bytes) != 10:
+        raise FlashError(f"код 3B 98 должен быть длиной 10 байт, получено {len(shop_bytes)}")
+    try:
+        date_bytes = mt35e_bcd_date(prog_date)
+    except ValueError as exc:
+        raise FlashError(f"некорректная дата программирования: {exc}") from exc
+    date_text = f"{date_bytes[0]:02X}{date_bytes[1]:02X}-{date_bytes[2]:02X}-{date_bytes[3]:02X}"
+    return vin_text, vin_bytes, shop_text, shop_bytes, date_bytes, date_text
+
+
+def _mt35e_reauth_after_reset(
+    client: KwpClient,
+    *,
+    step: StepFn | None,
+    step_timeout_ms: int,
+    init_timeout_ms: int,
+    retry_delay_s: float,
+    attempts: int = 3,
+) -> tuple[int, bytes]:
+    """Repeat 27 01/02 after an ECU reset.
+
+    The real MT35E rejects 27 02 with NRC 0x37 (requiredTimeDelayNotExpired)
+    if SecurityAccess is requested too soon after the reset.  Only this NRC
+    is retried (after waiting ``retry_delay_s`` and a fresh fast init); wrong
+    keys or other errors abort immediately.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = client.request(b"\x27\x01", timeout_ms=step_timeout_ms)
+            if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
+                raise KwpProtocolError(
+                    f"27 01 (повторно): неожиданный ответ {format_hex(resp)}", resp
+                )
+            seed = int.from_bytes(resp[2:4], "big")
+            key = mt35e_security_key(seed)
+            _prog_step(
+                step, f"SecurityAccess 27 01 (повторно): seed {format_hex(resp[2:4])} — выполнено"
+            )
+            resp = client.request(b"\x27\x02" + key, timeout_ms=step_timeout_ms)
+            if len(resp) < 2 or resp[0] != 0x67 or resp[1] != 0x02:
+                raise KwpProtocolError(
+                    f"27 02 (повторно): неожиданный ответ {format_hex(resp)}", resp
+                )
+        except NegativeResponseError as exc:
+            if exc.nrc == 0x37 and attempt < attempts:
+                log.warning(
+                    "27 02 (повторно): NRC 0x37 requiredTimeDelayNotExpired — "
+                    "пауза %.1f с и повтор (попытка %d из %d)",
+                    retry_delay_s,
+                    attempt,
+                    attempts,
+                )
+                _prog_step(
+                    step,
+                    f"SecurityAccess после сброса: ЭБУ просит паузу (NRC 0x37), "
+                    f"ждём {retry_delay_s:.1f} с — выполнено",
+                )
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+                client.start_communication("fast", timeout_ms=init_timeout_ms)
+                _prog_step(step, "Fast Init перед повтором SecurityAccess — выполнено")
+                continue
+            raise
+        _prog_step(
+            step,
+            f"Повторный SecurityAccess (seed {format_hex(seed.to_bytes(2, 'big'))}, "
+            f"ключ {format_hex(key)}) — выполнено",
+        )
+        return seed, key
+    raise AssertionError("unreachable")
+
+
+def _mt35e_finish_after_reset(
+    client: KwpClient,
+    *,
+    vin_text: str,
+    vin_bytes: bytes,
+    shop_text: str,
+    shop_bytes: bytes,
+    date_bytes: bytes,
+    step: StepFn | None,
+    step_timeout_ms: int,
+    init_timeout_ms: int,
+    reauth_delay_s: float,
+    busy_retries: int = 4,
+) -> None:
+    """Post-reset SPS tail: re-auth, 83 00/03, 3B 90/98/99, 82, 31 08, 82."""
+    if reauth_delay_s > 0:
+        _prog_step(
+            step,
+            f"Пауза {reauth_delay_s:.1f} с после сброса перед повторным SecurityAccess…",
+        )
+        time.sleep(reauth_delay_s)
+        _prog_step(
+            step, f"Пауза {reauth_delay_s:.1f} с после сброса — выполнено"
+        )
+        # After the pause the ECU no longer answers 27 01 until K-line is
+        # re-initialised; SPS also sends a fresh fast init right before re-auth.
+        client.start_communication("fast", timeout_ms=init_timeout_ms)
+        _prog_step(step, "Fast Init перед повторным SecurityAccess — выполнено")
+    _mt35e_reauth_after_reset(
+        client,
+        step=step,
+        step_timeout_ms=step_timeout_ms,
+        init_timeout_ms=init_timeout_ms,
+        retry_delay_s=reauth_delay_s,
+    )
+
+    # 13. Timing parameters again.
+    resp = client.request(b"\x83\x00", timeout_ms=step_timeout_ms)
+    if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x00:
+        raise KwpProtocolError(f"83 00 (повторно): неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, "Тайминги 83 00 (повторно) — выполнено")
+    resp = client.request(b"\x83\x03\x00\xFE\x01\xFE\x00", timeout_ms=step_timeout_ms)
+    if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x03:
+        raise KwpProtocolError(f"83 03 (повторно): неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, "Тайминги 83 03 (повторно) — выполнено")
+
+    # 14. Write VIN (3B 90), shopcode (3B 98), programming date (3B 99).
+    resp = client.request(b"\x3B\x90" + vin_bytes, timeout_ms=step_timeout_ms)
+    if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x90:
+        raise KwpProtocolError(f"3B 90: неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, f"Запись VIN 3B 90 ({vin_text}) — выполнено")
+
+    resp = client.request(b"\x3B\x98" + shop_bytes, timeout_ms=step_timeout_ms)
+    if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x98:
+        raise KwpProtocolError(f"3B 98: неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, f"Запись кода 3B 98 ({shop_text}) — выполнено")
+
+    resp = client.request(b"\x3B\x99" + date_bytes, timeout_ms=step_timeout_ms)
+    if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x99:
+        raise KwpProtocolError(f"3B 99: неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, f"Запись даты 3B 99 ({format_hex(date_bytes)}) — выполнено")
+
+    # 15. Stop communication, fast init, final routine 31 08, stop again.
+    resp = client.request(b"\x82", timeout_ms=step_timeout_ms)
+    if not resp or resp[0] != 0xC2:
+        raise KwpProtocolError(f"82: неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, "Остановка обмена 82 — выполнено")
+    client.start_communication("fast", timeout_ms=init_timeout_ms)
+    _prog_step(step, "Fast Init перед рутиной 31 08 — выполнено")
+
+    resp = client.request(b"\x31\x08", timeout_ms=step_timeout_ms, busy_retries=busy_retries)
+    if len(resp) < 2 or resp[0] != 0x71 or resp[1] != 0x08:
+        raise KwpProtocolError(f"31 08: неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, "Рутина 31 08 — выполнено")
+
+    resp = client.request(b"\x82", timeout_ms=step_timeout_ms)
+    if not resp or resp[0] != 0xC2:
+        raise KwpProtocolError(f"82 (финал): неожиданный ответ {format_hex(resp)}", resp)
+    _prog_step(step, "Финальная остановка обмена 82 — выполнено")
+
+
+def mt35e_finish_programming(
+    client: KwpClient,
+    *,
+    vin: str | None = None,
+    shopcode: bytes | str = MT35E_DEFAULT_SHOPCODE,
+    prog_date: date | datetime | str | bytes | None = None,
+    step: StepFn | None = None,
+    step_timeout_ms: int = 5000,
+    reset_delay_s: float = 0.8,
+    init_timeout_ms: int = 6000,
+    reauth_delay_s: float = MT35E_SECURITY_DELAY_S,
+    busy_retries: int = 4,
+) -> MT35EFinishResult:
+    """Complete the SPS sequence after 31 02 already confirmed the FLASH.
+
+    Does NOT erase or rewrite FLASH.  Performs a clean reset + fast init,
+    waits out the post-reset SecurityAccess delay, re-authenticates, sends
+    83 00/03, writes VIN/Shopcode/date (3B 90/98/99), stops communication,
+    runs fast init, routine 31 08 (with busy retries) and stops again.
+    """
+    vin_text, vin_bytes, shop_text, shop_bytes, date_bytes, date_text = (
+        _normalize_mt35e_program_fields(vin, shopcode, prog_date, client=client)
+    )
+    old_long = client.long_format
+    old_auto_recover = client.auto_recover
+    client.long_format = True
+    client.auto_recover = False
+    started = time.monotonic()
+    try:
+        if not client.comm_active:
+            client.start_communication("fast", timeout_ms=init_timeout_ms)
+        resp = client.request(b"\x11\x01", timeout_ms=step_timeout_ms)
+        if not resp or resp[0] != 0x51:
+            raise KwpProtocolError(f"11 01: неожиданный ответ {format_hex(resp)}", resp)
+        _prog_step(step, "Сброс ЭБУ 11 01 перед завершением — выполнено")
+        if reset_delay_s > 0:
+            time.sleep(reset_delay_s)
+        client.start_communication("fast", timeout_ms=init_timeout_ms)
+        _prog_step(step, "Fast Init после сброса — выполнено")
+        _mt35e_finish_after_reset(
+            client,
+            vin_text=vin_text,
+            vin_bytes=vin_bytes,
+            shop_text=shop_text,
+            shop_bytes=shop_bytes,
+            date_bytes=date_bytes,
+            step=step,
+            step_timeout_ms=step_timeout_ms,
+            init_timeout_ms=init_timeout_ms,
+            reauth_delay_s=reauth_delay_s,
+            busy_retries=busy_retries,
+        )
+        return MT35EFinishResult(
+            elapsed_s=time.monotonic() - started,
+            vin=vin_text,
+            shopcode=shop_text,
+            prog_date=date_text,
+        )
+    finally:
+        client.auto_recover = old_auto_recover
+        client.long_format = old_long
+
+
 def mt35e_program_flash(
     client: KwpClient,
     image: bytes,
@@ -662,6 +921,7 @@ def mt35e_program_flash(
     step_timeout_ms: int = 5000,
     block_timeout_ms: int = 5000,
     reset_delay_s: float = 0.8,
+    reauth_delay_s: float = MT35E_SECURITY_DELAY_S,
     init_timeout_ms: int = 6000,
     voltage_check: Callable[[], object] | None = None,
 ) -> MT35EProgrammingResult:
@@ -696,29 +956,9 @@ def mt35e_program_flash(
             f"расчёт {expected:04X} (поле 2 байта LE по смещению {MT35E_CAL_CHECKSUM_OFFSET:#x}); "
             "исправьте: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin"
         )
-    if vin is None:
-        vin_text = read_ecu_vin(client)
-    else:
-        vin_text = str(vin).strip()
-    try:
-        vin_bytes = vin_text.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise FlashError("VIN должен быть ASCII") from exc
-    if len(vin_bytes) != 17:
-        raise FlashError(f"VIN должен быть длиной 17 символов, получено {len(vin_bytes)}")
-    if isinstance(shopcode, str):
-        shop_text = shopcode
-        shop_bytes = shopcode.encode("ascii")
-    else:
-        shop_bytes = bytes(shopcode)
-        shop_text = shop_bytes.decode("ascii", "replace")
-    if len(shop_bytes) != 10:
-        raise FlashError(f"код 3B 98 должен быть длиной 10 байт, получено {len(shop_bytes)}")
-    try:
-        date_bytes = mt35e_bcd_date(prog_date)
-    except ValueError as exc:
-        raise FlashError(f"некорректная дата программирования: {exc}") from exc
-    date_text = f"{date_bytes[0]:02X}{date_bytes[1]:02X}-{date_bytes[2]:02X}-{date_bytes[3]:02X}"
+    vin_text, vin_bytes, shop_text, shop_bytes, date_bytes, date_text = (
+        _normalize_mt35e_program_fields(vin, shopcode, prog_date, client=client)
+    )
 
     expected_checksum = mt35e_image_checksum(data)
     old_long = client.long_format
@@ -833,64 +1073,20 @@ def mt35e_program_flash(
             client.start_communication("fast", timeout_ms=init_timeout_ms)
             _prog_step(step, init_title)
 
-        # 12. Re-authenticate after reset.
-        resp = client.request(b"\x27\x01", timeout_ms=step_timeout_ms)
-        if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
-            raise KwpProtocolError(f"27 01 (повторно): неожиданный ответ {format_hex(resp)}", resp)
-        seed = int.from_bytes(resp[2:4], "big")
-        key = mt35e_security_key(seed)
-        resp = client.request(b"\x27\x02" + key, timeout_ms=step_timeout_ms)
-        if len(resp) < 2 or resp[0] != 0x67 or resp[1] != 0x02:
-            raise KwpProtocolError(f"27 02 (повторно): неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(
-            step,
-            f"Повторный SecurityAccess (seed {format_hex(seed.to_bytes(2, 'big'))}, "
-            f"ключ {format_hex(key)}) — выполнено",
+        # 12-15. Pause after reset (real ECU NRC 0x37 otherwise), re-auth,
+        # 83 00/03, 3B 90/98/99, 82, fast init, 31 08, 82.
+        _mt35e_finish_after_reset(
+            client,
+            vin_text=vin_text,
+            vin_bytes=vin_bytes,
+            shop_text=shop_text,
+            shop_bytes=shop_bytes,
+            date_bytes=date_bytes,
+            step=step,
+            step_timeout_ms=step_timeout_ms,
+            init_timeout_ms=init_timeout_ms,
+            reauth_delay_s=reauth_delay_s,
         )
-
-        # 13. Timing parameters again.
-        resp = client.request(b"\x83\x00", timeout_ms=step_timeout_ms)
-        if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x00:
-            raise KwpProtocolError(f"83 00 (повторно): неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Тайминги 83 00 (повторно) — выполнено")
-        resp = client.request(b"\x83\x03\x00\xFE\x01\xFE\x00", timeout_ms=step_timeout_ms)
-        if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x03:
-            raise KwpProtocolError(f"83 03 (повторно): неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Тайминги 83 03 (повторно) — выполнено")
-
-        # 14. Write VIN (3B 90), shopcode (3B 98), programming date (3B 99).
-        resp = client.request(b"\x3B\x90" + vin_bytes, timeout_ms=step_timeout_ms)
-        if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x90:
-            raise KwpProtocolError(f"3B 90: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"Запись VIN 3B 90 ({vin_text}) — выполнено")
-
-        resp = client.request(b"\x3B\x98" + shop_bytes, timeout_ms=step_timeout_ms)
-        if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x98:
-            raise KwpProtocolError(f"3B 98: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"Запись кода 3B 98 ({shop_text}) — выполнено")
-
-        resp = client.request(b"\x3B\x99" + date_bytes, timeout_ms=step_timeout_ms)
-        if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x99:
-            raise KwpProtocolError(f"3B 99: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"Запись даты 3B 99 ({format_hex(date_bytes)}) — выполнено")
-
-        # 15. Stop communication, fast init, final routine 31 08, stop again.
-        resp = client.request(b"\x82", timeout_ms=step_timeout_ms)
-        if not resp or resp[0] != 0xC2:
-            raise KwpProtocolError(f"82: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Остановка обмена 82 — выполнено")
-        client.start_communication("fast", timeout_ms=init_timeout_ms)
-        _prog_step(step, "Fast Init перед рутиной 31 08 — выполнено")
-
-        resp = client.request(b"\x31\x08", timeout_ms=step_timeout_ms, busy_retries=4)
-        if len(resp) < 2 or resp[0] != 0x71 or resp[1] != 0x08:
-            raise KwpProtocolError(f"31 08: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Рутина 31 08 — выполнено")
-
-        resp = client.request(b"\x82", timeout_ms=step_timeout_ms)
-        if not resp or resp[0] != 0xC2:
-            raise KwpProtocolError(f"82 (финал): неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Финальная остановка обмена 82 — выполнено")
 
         return MT35EProgrammingResult(
             elapsed_s=time.monotonic() - started,

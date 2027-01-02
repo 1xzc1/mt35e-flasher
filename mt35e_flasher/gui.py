@@ -79,6 +79,7 @@ from .mt35e import (
     MT35E_FLASH_SIZE,
     MT35E_PROG_BLOCKS,
     MT35E_PROG_SIZE,
+    MT35E_SECURITY_DELAY_S,
     MT35EProgrammingResult,
     FlashError,
     IdentificationResult,
@@ -2605,6 +2606,15 @@ class MT35EApp:
         def work() -> MT35EProgrammingResult:
             with keep_awake(), session.keepalive_suspended():
                 voltage_check = None
+                if not real:
+                    # Simulator has no live backup: capture the DTC baseline
+                    # before programming (the real ECU keeps stored DTCs).
+                    try:
+                        sim_dtcs, _ = read_dtc_auto(session.client)
+                    except Exception:  # noqa: BLE001
+                        sim_dtcs = None
+                    if sim_dtcs is not None:
+                        self.q.put(("prog_dtcs_before", sim_dtcs))
                 if real:
                     mv, warn = ensure_flash_voltage(session.device, allow_low=False)
                     if warn:
@@ -2830,6 +2840,7 @@ class MT35EApp:
                     step_timeout_ms=5000,
                     block_timeout_ms=5000,
                     reset_delay_s=0.0 if session.simulated else 0.8,
+                    reauth_delay_s=0.0 if session.simulated else MT35E_SECURITY_DELAY_S,
                     voltage_check=voltage_check,
                 )
 

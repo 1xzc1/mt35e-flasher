@@ -408,7 +408,7 @@ def scenario_wizard() -> None:
         assert "✓ VIN 1A 80: W0L0TEST000000001" in post_text, post_text
         assert "✓ Shopcode 1A 80: T123456789" in post_text, post_text
         assert "✓ Дата программирования 1A 80:" in post_text, post_text
-        assert "✓ DTC: кодов неисправностей нет" in post_text, post_text
+        assert "✓ DTC: новых кодов нет; остались прежние" in post_text, post_text
         assert "Итог: пост-проверка пройдена" in post_text, post_text
         post_steps = app.prog_steps_text.get("1.0", "end")
         assert "Пост-проверка: fast init 81 — выполнено" in post_steps, post_steps

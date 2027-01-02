@@ -191,6 +191,7 @@ class ProgramRecoveryGuardTests(unittest.TestCase):
             prog_date="2026-12-31",
             step=step,
             reset_delay_s=0.0,
+            reauth_delay_s=0.0,
         )
         self.assertEqual(seen_flags, [False])  # recovery disabled right after 10 85
         self.assertTrue(self.s.client.auto_recover)  # restored afterwards
@@ -212,6 +213,7 @@ class ProgramRecoveryGuardTests(unittest.TestCase):
                 shopcode="T000000000",
                 prog_date="2026-12-31",
                 reset_delay_s=0.0,
+                reauth_delay_s=0.0,
             )
             self.assertEqual(result.bytes_written, MT35E_PROG_SIZE)
             # connect + automatic reopen before 10 85 + 3 fast-inits inside program

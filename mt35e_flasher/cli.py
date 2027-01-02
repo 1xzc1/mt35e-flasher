@@ -24,11 +24,13 @@ from .firmware import (
     parse_size,
 )
 from .kwp import (
+    Dtc,
     KwpClient,
     KwpError,
     NegativeResponseError,
     NoResponseError,
     format_hex,
+    parse_dtc_code,
 )
 from .live import (
     LIVE_CLI_TABLE_HEADER,
@@ -49,6 +51,7 @@ from .mt35e import (
     MT35E_PROG_BLOCKS,
     MT35E_PROG_BLOCK_SIZE,
     MT35E_PROG_SIZE,
+    MT35E_SECURITY_DELAY_S,
     MT35E_SOURCE,
     MT35E_TARGET,
     FlashError,
@@ -57,6 +60,7 @@ from .mt35e import (
     identify_ecu,
     mt35e_calibration_checksum,
     mt35e_calibration_marker,
+    mt35e_finish_programming,
     mt35e_fix_calibration_checksum,
     mt35e_image_checksum,
     mt35e_program_flash,
@@ -1042,6 +1046,14 @@ def cmd_program(args: argparse.Namespace) -> int:
     with keep_awake():
         with connected(args) as s:
             s.suspend_keepalive()
+            if not real and args.post_check:
+                # Simulator has no live backup; capture the DTC baseline before
+                # programming so pre-existing codes are not reported as new.
+                try:
+                    pre_dtcs, _ = read_dtc_auto(s.client)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"WARNING: не удалось прочитать DTC до прошивки: {exc}")
+                    pre_dtcs = None
             voltage_check = None
             if real:
                 ident = None
@@ -1196,6 +1208,7 @@ def cmd_program(args: argparse.Namespace) -> int:
                     block_timeout_ms=args.block_timeout_ms,
                     step_timeout_ms=args.step_timeout_ms,
                     reset_delay_s=0.0 if args.sim else args.reset_delay_ms / 1000.0,
+                    reauth_delay_s=0.0 if args.sim else MT35E_SECURITY_DELAY_S,
                     voltage_check=voltage_check,
                 )
             finally:
@@ -1224,6 +1237,152 @@ def cmd_program(args: argparse.Namespace) -> int:
                     )
                     return 1
     return 0
+
+
+def _parse_baseline_dtcs(items: Sequence[str]) -> list[Dtc] | None:
+    """Parse --baseline-dtc values (P0170,P1700,...) into DTC objects."""
+    result: list[Dtc] = []
+    for item in items:
+        for token in item.replace(";", ",").split(","):
+            token = token.strip()
+            if token:
+                result.append(Dtc(parse_dtc_code(token), 0))
+    return result if result else None
+
+
+def cmd_finish(args: argparse.Namespace) -> int:
+    """Complete SPS steps 12-15 after 31 02 already confirmed FLASH (no erase)."""
+    real = not args.sim
+    vin_write = args.vin
+    shopcode_write = args.shopcode
+    prog_date = args.prog_date or time.strftime("%Y-%m-%d")
+    if real and not args.yes:
+        try:
+            answer = input("Введите FINISH (заглавными), чтобы завершить программирование: ").strip()
+        except EOFError:
+            answer = ""
+        if answer != "FINISH":
+            print("Отменено пользователем.")
+            return 2
+    pre_errors, pre_warnings = validate_program_fields(
+        vin_write or ("X" * 17), shopcode_write, prog_date, real=real
+    )
+    if pre_errors:
+        print("Ошибка: некорректные данные для записи:", file=sys.stderr)
+        for err in pre_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+    for warning in pre_warnings:
+        print(f"WARNING: {warning}")
+    try:
+        baseline_dtcs = _parse_baseline_dtcs(args.baseline_dtc)
+    except ValueError as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 2
+
+    def step(message: str) -> None:
+        print(f"[OK] {message}", flush=True)
+
+    with keep_awake():
+        with connected(args) as s:
+            s.suspend_keepalive()
+            if real:
+                ident = identify_ecu(s.client, ids=(0x80, 0x81, 0x82, 0x90))
+                _print_ident(ident)
+                if not ident.looks_like_mt35e and not args.force_ecu:
+                    print(
+                        "Ошибка: ЭБУ не опознан как MT35E/Delphi (добавьте --force-ecu, если уверены).",
+                        file=sys.stderr,
+                    )
+                    return 2
+                resolved_vin = vin_write or ident.vin or ""
+                field_errors, field_warnings = validate_program_fields(
+                    resolved_vin, shopcode_write, prog_date, real=True
+                )
+                if field_errors:
+                    print("Ошибка: некорректные данные для записи:", file=sys.stderr)
+                    for err in field_errors:
+                        print(f"  - {err}", file=sys.stderr)
+                    return 2
+                for warning in field_warnings:
+                    print(f"WARNING: {warning}")
+                mv, warn = ensure_flash_voltage(s.device, allow_low=args.allow_low_voltage)
+                if warn:
+                    print(f"WARNING: {warn}")
+                step(f"Питание перед завершением: {mv / 1000.0:.2f} В")
+            result = mt35e_finish_programming(
+                s.client,
+                vin=vin_write,
+                shopcode=shopcode_write,
+                prog_date=prog_date,
+                step=step,
+                step_timeout_ms=args.step_timeout_ms,
+                reset_delay_s=0.0 if args.sim else args.reset_delay_ms / 1000.0,
+                reauth_delay_s=0.0 if args.sim else MT35E_SECURITY_DELAY_S,
+            )
+            print(f"[OK] Завершение программирования MT35E — выполнено: {result.summary()}")
+            if args.post_check:
+                print("Пост-проверка: fast init → 1A 80/1A 90 → DTC (только чтение)…")
+                post = run_post_program_check(
+                    s.client,
+                    expected_vin=result.vin,
+                    expected_shopcode=result.shopcode,
+                    expected_prog_date=result.prog_date,
+                    pre_existing_dtcs=baseline_dtcs,
+                    step=step,
+                )
+                print(post.report())
+                if post.ok:
+                    print("[OK] Пост-проверка пройдена — выполнено")
+                else:
+                    print(
+                        "[!] Пост-проверка требует внимания — см. пункты с ✗.",
+                        file=sys.stderr,
+                    )
+                    return 1
+    return 0
+
+
+def cmd_postcheck(args: argparse.Namespace) -> int:
+    """Read-only post-programming check: 1A 80/90 + DTC vs expected values."""
+    try:
+        baseline = _parse_baseline_dtcs(args.baseline_dtc)
+    except ValueError as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 2
+
+    def step(message: str) -> None:
+        print(f"[OK] {message}", flush=True)
+
+    with connected(args) as s:
+        s.suspend_keepalive()
+        expected_vin = args.vin
+        expected_shop = args.shopcode
+        expected_date = args.prog_date
+        if not expected_vin or not expected_shop or not expected_date:
+            ident = identify_ecu(s.client, ids=(0x80, 0x90))
+            info = ident.ident_80
+            if not expected_vin:
+                expected_vin = ident.vin or ""
+            if not expected_shop:
+                expected_shop = (info.shopcode if info else None) or ""
+            if not expected_date:
+                expected_date = (info.programming_date if info else None) or ""
+            print("Ожидаемые значения не заданы полностью — недостающие взяты из текущего ЭБУ.")
+        post = run_post_program_check(
+            s.client,
+            expected_vin=expected_vin,
+            expected_shopcode=expected_shop,
+            expected_prog_date=expected_date,
+            pre_existing_dtcs=baseline,
+            step=step,
+        )
+        print(post.report())
+        if post.ok:
+            print("[OK] Пост-проверка пройдена — выполнено")
+            return 0
+        print("[!] Пост-проверка требует внимания — см. пункты с ✗.", file=sys.stderr)
+        return 1
 
 
 def cmd_terminal(args: argparse.Namespace) -> int:
@@ -1444,6 +1603,40 @@ def build_parser() -> argparse.ArgumentParser:
                    help="восстановление прерванной прошивки: явно использовать свежий живой бэкап "
                         "из --live-backup-dir (2 ч) вместо живого чтения и 1A 80")
     p.set_defaults(func=cmd_program)
+
+    p = sub.add_parser(
+        "finish",
+        help="дозавершить SPS без стирания: 27 → 83 → 3B 90/98/99 → 82 → fast init → 31 08 → 82",
+    )
+    add_conn_args(p)
+    p.add_argument("--vin", help="VIN для 3B 90 (по умолчанию читается из ЭБУ 1A 90)")
+    p.add_argument("--shopcode", default=MT35E_DEFAULT_SHOPCODE.decode("ascii"),
+                   help="код для 3B 98, 10 ASCII-символов (по умолчанию T000000000)")
+    p.add_argument("--prog-date", help="дата для 3B 99: YYYY-MM-DD (по умолчанию сегодня)")
+    p.add_argument("--step-timeout-ms", type=int, default=5000, help="таймаут шага, мс (5000)")
+    p.add_argument("--reset-delay-ms", type=int, default=800, help="пауза после сброса 11 01, мс (800)")
+    p.add_argument("--yes", action="store_true", help="не спрашивать подтверждение FINISH")
+    p.add_argument("--allow-low-voltage", action="store_true", help="не блокировать при U < 10.5 В")
+    p.add_argument("--force-ecu", action="store_true", help="продолжить, даже если ЭБУ не опознан как MT35E")
+    p.add_argument("--post-check", action="store_true",
+                   help="после завершения проверить 1A 80/90 + DTC")
+    p.add_argument("--baseline-dtc", action="append", default=[],
+                   help="исходные DTC до прошивки для --post-check через запятую "
+                        "(например, P0170,P1700,P1612): они не считаются новыми (можно повторять)")
+    p.set_defaults(func=cmd_finish)
+
+    p = sub.add_parser(
+        "postcheck",
+        help="проверка после прошивки (только чтение): 1A 80/90 ↔ VIN/Shopcode/дата + DTC",
+    )
+    add_conn_args(p)
+    p.add_argument("--vin", help="ожидаемый VIN (по умолчанию — текущий из ЭБУ)")
+    p.add_argument("--shopcode", help="ожидаемый Shopcode (по умолчанию — текущий из 1A 80)")
+    p.add_argument("--prog-date", help="ожидаемая дата программирования YYYY-MM-DD (по умолчанию — текущая)")
+    p.add_argument("--baseline-dtc", action="append", default=[],
+                   help="исходные DTC до прошивки через запятую (например, P0170,P1700,P1612): "
+                        "они не считаются новыми (можно повторять)")
+    p.set_defaults(func=cmd_postcheck)
 
     p = sub.add_parser("terminal", help="интерактивный KWP2000-терминал")
     add_conn_args(p)

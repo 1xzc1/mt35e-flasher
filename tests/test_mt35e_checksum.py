@@ -217,6 +217,7 @@ class ChecksumCliTests(unittest.TestCase):
                     vin="W0L0TEST000000001",
                     prog_date="2026-12-31",
                     reset_delay_s=0.0,
+                    reauth_delay_s=0.0,
                 )
             self.assertIn("внутренняя контрольная сумма", str(cm.exception))
             self.assertEqual(list(ecu.requests_seen), before)
@@ -237,6 +238,7 @@ class ChecksumCliTests(unittest.TestCase):
                     vin="W0L0TEST000000001",
                     prog_date="2026-12-31",
                     reset_delay_s=0.0,
+                    reauth_delay_s=0.0,
                 )
             self.assertIn("маркер", str(cm.exception))
             self.assertEqual(list(ecu.requests_seen), before)

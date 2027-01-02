@@ -86,6 +86,7 @@ class ProgramVoltageGuardTests(unittest.TestCase):
             shopcode="T000000000",
             prog_date="2026-12-31",
             reset_delay_s=0.0,
+            reauth_delay_s=0.0,
             voltage_check=check,
         )
         self.assertEqual(calls, ["voltage"])
@@ -99,6 +100,7 @@ class ProgramVoltageGuardTests(unittest.TestCase):
                 shopcode="T000000000",
                 prog_date="2026-12-31",
                 reset_delay_s=0.0,
+                reauth_delay_s=0.0,
                 voltage_check=lambda: (_ for _ in ()).throw(FlashError("напряжение 9.00 В ниже 10.5 В")),
             )
         self.assertIn("ниже 10.5", str(cm.exception))
