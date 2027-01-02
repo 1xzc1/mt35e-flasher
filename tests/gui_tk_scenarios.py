@@ -26,8 +26,8 @@ class _Skip(Exception):
 def _require_stock() -> None:
     if not STOCK.exists():
         raise _Skip(
-            "стоковый образ отсутствует: проприетарные бинарники не входят в репозиторий "
-            "(локальный файл incoming/dumps/MT35E_2.1_stock_2026-12-31.bin)"
+            "stock fixture is missing: proprietary binaries are not part of the repository "
+            "(local file incoming/dumps/MT35E_2.1_stock_2026-12-31.bin)"
         )
 
 
@@ -35,8 +35,8 @@ def _require_editor_fixtures() -> None:
     _require_stock()
     if not COMBO_SRC.exists():
         raise _Skip(
-            "комбо-образ отсутствует: проприетарные бинарники не входят в репозиторий "
-            "(локальный файл work/x0900001/x0900001_e2_egr_off_fan108_105_480k.bin)"
+            "combo fixture is missing: proprietary binaries are not part of the repository "
+            "(local file work/x0900001/x0900001_e2_egr_off_fan108_105_480k.bin)"
         )
 
 
@@ -56,7 +56,7 @@ def _open_app(sim: bool, initial_tab: str | None = None):
         for p in reversed(patches):
             p.stop()
         if type(exc).__name__ == "TclError":
-            raise _Skip(f"Tk/дисплей недоступен: {exc}") from exc
+            raise _Skip(f"Tk/display unavailable: {exc}") from exc
         raise
     app.root.withdraw()
     app.root.update()
@@ -1138,7 +1138,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _SCENARIOS[name]()
     except _Skip as exc:
-        print(f"SKIP: {exc}")
+        text = str(exc).encode("ascii", "backslashreplace").decode("ascii")
+        print(f"SKIP: {text}")
         return 77
     print(f"SCENARIO OK: {name}")
     return 0
