@@ -37,3 +37,12 @@ dist/windows/*.zip
 # Local UI settings (language, etc.)
 settings.json
 settings.json.part
+
+# Proprietary GM/Delphi firmware dumps and calibration candidates are not
+# published in this repository (kept locally only; see README).
+incoming/dumps/*.bin
+incoming/dumps/*.hex
+incoming/dumps/*.bin1
+work/x0900001/*.bin
+work/x0900001/*.bin1
+work/x0900001/*.hex

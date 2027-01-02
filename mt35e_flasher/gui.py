@@ -44,6 +44,7 @@ from .editor import (
     FAN_STAGES,
     FanProfile,
     FirmwareEditor,
+    UnconfirmedRevisionError,
     default_edited_path,
     default_fan_profiles_path,
     delete_fan_profile,
@@ -1612,8 +1613,8 @@ class MT35EApp:
         guard.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         self.expert_check = ttk.Checkbutton(
             guard,
-            text=tr("Экспертный режим: показывать вкладку «KWP2000 (эксперим.)» на реальном адаптере "
-            "и не запрашивать подтверждения в терминале"),
+            text=tr("Экспертный режим: не запрашивать подтверждения опасных запросов в терминале "
+            "(устаревшая вкладка KWP2000 на реальном ЭБУ остаётся скрытой)"),
             variable=self.expert_var,
             command=self._on_expert_change,
         )
@@ -1723,8 +1724,13 @@ class MT35EApp:
             pass
 
     def _update_experimental_tab_visibility(self) -> None:
-        """Show legacy KWP2000 tab in simulator or expert mode; hide otherwise."""
-        show = self.mode_var.get() == "sim" or bool(self.expert_var.get())
+        """Show legacy KWP2000 tab in simulator only; never on a real ECU.
+
+        Expert mode only controls terminal confirmations now: the old
+        standard-KWP2000 read/write tab is guaranteed not to work on MT35E 2.1
+        and is intentionally hidden from real adapters.
+        """
+        show = self.mode_var.get() == "sim"
         tab_id = str(self.tab_flash)
         tabs = tuple(str(t) for t in self.notebook.tabs())
         if show == (tab_id in tabs):
@@ -1747,13 +1753,12 @@ class MT35EApp:
         self._update_experimental_tab_visibility()
         if self.expert_var.get():
             self._append_log(
-                tr("Экспертный режим включён: вкладка KWP2000 (эксперим.) видна на реальном адаптере, "
-                "подтверждения опасных запросов в терминале отключены.")
+                tr("Экспертный режим включён: подтверждения опасных запросов в терминале отключены "
+                "(устаревшая вкладка KWP2000 на реальном ЭБУ остаётся скрытой).")
             )
         else:
             self._append_log(
-                tr("Экспертный режим выключен: вкладка KWP2000 (эксперим.) скрыта на реальном адаптере, "
-                "подтверждения опасных запросов в терминале включены.")
+                tr("Экспертный режим выключен: подтверждения опасных запросов в терминале включены.")
             )
 
     def _set_busy(self, name: str, busy: bool) -> None:
@@ -3661,6 +3666,8 @@ class MT35EApp:
         )
         if ed.checksum_fixed_on_load:
             meta += tr(" · внутр. КС пересчитана в памяти")
+        if ed.unverified_revision:
+            meta += tr(" · ВНИМАНИЕ: ревизия не подтверждена (смещения x0900001)")
         if ed.has_unsaved_changes:
             meta += tr(" · есть несохранённые изменения")
         self.editor_meta_var.set(meta)
@@ -3708,7 +3715,20 @@ class MT35EApp:
             return
         try:
             data = load_image_bytes(path)
-            editor = FirmwareEditor(data, path=path)
+            try:
+                editor = FirmwareEditor(data, path=path)
+            except UnconfirmedRevisionError as exc:
+                if not messagebox.askyesno(
+                    tr("Ревизия ПО не подтверждена"),
+                    tr("Образ не опознан как подтверждённая ревизия x0900001 "
+                    "(Z16XEP / D06001 / 12249823 JY / FHWC).\n\n"
+                    "Редактор применит те же смещения (EGR, E2, вентилятор, поле КС 0x70000), "
+                    "но для другой ревизии ПО они могут отличаться.\n\n"
+                    "Всё равно открыть образ для редактирования на свой риск?"),
+                ):
+                    self._append_log(tr(f"Редактор: открытие {path} отменено (ревизия не подтверждена)"))
+                    return
+                editor = FirmwareEditor(data, path=path, allow_unknown_revision=True)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(tr("Ошибка открытия образа"), str(exc))
             self._append_log(tr(f"Редактор: не удалось открыть {path}: {exc}"))
@@ -3717,11 +3737,12 @@ class MT35EApp:
         self._editor_refresh_all()
         self.notebook.select(self.tab_editor)
         note = tr("; внутренняя КС пересчитана в памяти") if editor.checksum_fixed_on_load else ""
+        warn = tr("; ВНИМАНИЕ: ревизия не подтверждена, смещения x0900001") if editor.unverified_revision else ""
         self._append_log(
             tr(f"[OK] Редактор: открыт образ {path}: {len(editor.data)} Б, sum16 {editor.sum16:04X}, "
             f"EGR {self._editor_state_text(editor.egr_state().enabled)}, "
             f"E2 {self._editor_state_text(editor.e2_state().enabled)}, вентилятор: {editor.fan_profile()}"
-            f"{note} — выполнено")
+            f"{note}{warn} — выполнено")
         )
 
     def _editor_toggle_system(self, key: str, enabled: bool) -> None:

@@ -581,6 +581,12 @@ def _read_and_report(s: EcuSession, args: argparse.Namespace, *, label: str = tr
 
 
 def cmd_read(args: argparse.Namespace) -> int:
+    if not args.sim:
+        print(
+            tr("Устаревшая команда стандартного KWP2000: на реальном MT35E 2.1 не работает. "
+            "Используйте read-mt35e (чтение) и program (запись)."),
+            file=sys.stderr,
+        )
     out = Path(args.output).expanduser()
     if out.exists() and not args.overwrite:
         print(tr(f"Ошибка: файл {out} уже существует (используйте --overwrite или другое имя)."), file=sys.stderr)
@@ -594,6 +600,12 @@ def cmd_read(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    if not args.sim:
+        print(
+            tr("Устаревшая команда стандартного KWP2000: на реальном MT35E 2.1 не работает. "
+            "Используйте read-mt35e (чтение) и program (запись)."),
+            file=sys.stderr,
+        )
     img = load_firmware(args.firmware)
     print(tr(f"Эталон : {args.firmware} — {format_size(img.size)}, SHA-256 {img.sha256}"))
     for w in firmware_warnings(img):
@@ -1509,20 +1521,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help=tr("дополнительно проверить сессии 10 85/86/87/89 и сервисы чтения в них (без записи)"))
     p.set_defaults(func=cmd_probe)
 
-    p = sub.add_parser("read", help=tr("прочитать FLASH/область памяти в .bin (экспериментально)"))
+    p = sub.add_parser("read", help=tr("прочитать FLASH/область в .bin (устаревшая команда, не для MT35E 2.1: только симулятор/стенд)"))
     add_conn_args(p)
     add_read_args(p)
     p.add_argument("-o", "--output", required=True, help=tr("куда сохранить .bin"))
     p.add_argument("--overwrite", action="store_true", help=tr("перезаписать существующий файл"))
     p.set_defaults(func=cmd_read)
 
-    p = sub.add_parser("verify", help=tr("прочитать FLASH и сравнить с файлом"))
+    p = sub.add_parser("verify", help=tr("прочитать FLASH и сравнить с файлом (устаревшая команда, не для MT35E 2.1)"))
     add_conn_args(p)
     add_read_args(p)
     p.add_argument("firmware", help=tr("эталонный .bin/.hex"))
     p.set_defaults(func=cmd_verify)
 
-    p = sub.add_parser("write", help=tr("записать прошивку (ЭКСПЕРИМЕНТАЛЬНО, только с бэкапом)"))
+    p = sub.add_parser("write", help=tr("записать прошивку (устаревшая экспериментальная команда, не для MT35E 2.1)"))
     add_conn_args(p)
     p.add_argument("firmware", help=tr("файл прошивки .bin/.hex"))
     p.add_argument("--address", type=parse_int, help=tr("адрес записи (по умолчанию — база из резервной копии)"))

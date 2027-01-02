@@ -67,28 +67,30 @@ next to `backups/`/`logs/`, excluded from git). CLI: `python -m mt35e_flasher --
 >   (completion without erasing) and the read-only `postcheck` command.
 > * `unlock` (`10 85` + `27 01/02` + `11 01`) and FLASH reading were verified on a real ECU earlier
 >   (31.12.2026).
-> * SecurityAccess: seed `1E31` → key `4BF8` using the SPS `0x0C` algorithm:
->   `key = ~(bswap16(seed) + 0x82E9) & 0xFFFF`.
+> * SecurityAccess: the key is **computed dynamically** from any 16-bit seed using the SPS `0x0C`
+>   algorithm (there is no hard-coded key): `key = ~(bswap16(seed) + 0x82E9) & 0xFFFF`; on the real ECU seed `1E31` → key `4BF8`.
 > * **Reading MT35E 2.1 FLASH over OBD works** via the SPS/GM KWP2000 dialect: `23 <addr:3> <size:1>`
 >   **without ALFID** (the `CKwp2000ServiceCollection::ReadMemoryByAddress` method from `spsvcs.dll`). Verified
 >   on a real ECU on 31.12.2026: 250-byte blocks match the stock SPS image byte-for-byte;
 >   CLI command — `read-mt35e`. The standard format with ALFID (`23 33 ...`) is rejected by this ECU (NRC 0x12).
-> * Stock image from the SPS cache: `incoming/dumps/MT35E_2.1_stock_2026-12-31.bin` (491,520 bytes,
+> * Stock image from the SPS cache (local file, not included in the public repository): `incoming/dumps/MT35E_2.1_stock_2026-12-31.bin` (491,520 bytes,
 >   SHA-256 `ae8f800a…db0a8`, sum16 `0x133E`).
 > * **The internal checksum of MT35E 2.1 calibrations was found and implemented**: a 2-byte LE field at offset
 >   `0x70000` (OBD `0xA78000`, TriCore `0xA0078000`), marker `0xDC` at `0x70002`; the checksum equals the
 >   sum of 16-bit LE words of the entire image (excluding the field itself) modulo 65536. Stock: `0x8AC6`.
 >   Command `checksum FILE [--fix -o FIXED.bin]`, validation in `program` and GUI pre-flight;
 >   details — **[docs/CHECKSUM.md](docs/CHECKSUM.md)**.
-> * The old `read`/`write` commands (standard KWP2000 services with ALFID) remain experimental
->   and are not suitable for a real MT35E 2.1; use `read-mt35e` for reading and `program` for writing
->   (and `finish` to complete the tail).
+> * The old `read`/`write` commands (standard KWP2000 services with ALFID) are kept only for the
+>   simulator/bench ECUs and are not suitable for a real MT35E 2.1; in the GUI the “KWP2000 (experimental)”
+>   tab is shown in the simulator only and is always hidden on a real ECU (even in “Expert mode”).
+>   Use `read-mt35e` for reading and `program` for writing (and `finish` to complete the tail).
 > * Details: **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**, GUI improvement plan:
 >   **[docs/GUI_IMPROVEMENTS.md](docs/GUI_IMPROVEMENTS.md)**, technical reports — in `work/x0900001/`
 >   (E2, EGR off, fan thresholds, checksum) and `docs/CHECKSUM.md`.
-> * The repository also contains **firmware/dumps/calibration candidates** (`incoming/dumps/`, `work/x0900001/`).
->   Personal logs (SPS/session logs), VIN/Shopcode and third-party proprietary utilities are not included
->   in the public repository.
+> * **Proprietary binary dumps and firmware images** (`incoming/dumps/*.bin`, `work/x0900001/*.bin`)
+>   are not included in the public repository (local copies are ignored via `.gitignore`); use your
+>   own dumps. Personal logs (SPS/session logs), VIN/Shopcode and third-party proprietary utilities
+>   are also not included.
 > * The portable build is published in **GitHub Releases**:
 >   <https://github.com/1xzc1/mt35e-flasher/releases/tag/v0.1.1> — `MT35E-Flasher-Windows-Portable.zip`
 >   (18,325,314 bytes, SHA-256 `c757a0f3b73ebdc0c9e30a7b1dc95555fed5eb5e0f2e3a94e945cf11ef735ac0`).
@@ -110,14 +112,14 @@ next to `backups/`/`logs/`, excluded from git). CLI: `python -m mt35e_flasher --
 | Arbitrary KWP2000 request | `raw`, `terminal` | "Terminal" tab | hex request → hex response |
 | Safe probing | `probe` | — | read-only: `3E`, `23`, `35`, `18`, `21` |
 | Read MT35E 2.1 FLASH (OBD) | `read-mt35e -o FILE` | "MT35E Flashing" tab → "Read ECU firmware (MT35E 2.1)" | SPS dialect `23 <addr:3> <size:1>` without ALFID; 491,520 bytes in 250-byte blocks, ~1967 requests (~10–13 min on K-line); progress bar, saving to `backups/`, auto-verification of SHA-256 against stock and local images; verified on a real ECU |
-| Read FLASH (standard) | `read` | "FLASH" tab (exp.) | `upload` (0x35/0x36) or `rba` (0x23) with ALFID; does not work for MT35E 2.1 |
+| Read FLASH (standard) | `read` | simulator only | `upload` (0x35/0x36) or `rba` (0x23) with ALFID; does not work for MT35E 2.1, tab hidden on real ECU |
 | Verify against file | `verify` | "Verify file against ECU" | byte-by-byte comparison + difference ranges |
-| Write FLASH (exp.) | `write` | "Write FLASH…" | **experimental** for standard KWP2000: `download` (0x34/0x36/0x37) or `wma` (0x3D), pre/post steps, backup, verification |
+| Write FLASH (exp.) | `write` | simulator only | **experimental** for standard KWP2000: `download` (0x34/0x36/0x37) or `wma` (0x3D), pre/post steps, backup, verification; do not use on a real MT35E 2.1 |
 | `unlock` access check | `unlock` | "MT35E Flashing" tab | `10 85` + `27 01/02` (seed `1E31` → key `4BF8`) + `11 01`; in GUI, fast init is performed after the reset; `unlock` itself is verified on a real ECU |
 | MT35E checksum validate/recompute | `checksum FILE [--fix -o OUT]` | "MT35E Flashing" tab (status) | Internal checksum of calibrations (field `0x70000`, marker `0xDC`); `--fix` recomputes the checksum and shows the new `31 02`; works locally, without an ECU |
 | Image validation and pre-flight | — | "MT35E Flashing" tab | locally: `.bin/.hex/.bin1` (gzip), SHA-256/MD5/CRC32/sum16, internal checksum and marker, comparison with stock; pre-flight: image + power + ECU identification (read-only) + **software compatibility check**: image tokens (e.g. `Z16XEP`, `D06001`, `12249823 JY`, `FHWC` for `x0900001`; read from catalog `0x77FC0`) must be found in the ECU `1A 80` response |
 | Real MT35E flashing | `program [--post-check] [--recover]`, `finish`, `postcheck` | "MT35E Flashing" tab → "Flashing wizard (step-by-step)" | Verified SPS sequence (tested on a real ECU on 02.01.2027): erase, 491,520 bytes in 250-byte blocks, checksum check, 10.5 s pause + fast init before the repeated `27`, `3B`, `31 08`; before writing starts it checks marker `0xDC`, internal checksum and software compatibility with `1A 80` (`--force-compat` — bypass in CLI); CLI validates VIN/Shopcode/date before backup and forbids `T000000000` for real; before `31 01` voltage is re-checked (`mv<=0` blocks); live backup 491,520 bytes + JSON of `1A 80..9F` and DTCs (or an explicit `--recover` from a fresh backup); `finish` completes the tail without erasing; `postcheck --post-check` — `1A 80/90 + DTC` check |
-| Mini firmware editor | — | "Firmware editor" tab | Open dump/image → no raw hex: EGR systems (on/off), E2 (HO2S + catalyst) with colored toggles and statuses from the file; Twinport/EVAP shown as unconfirmed; fan thresholds: "Our profile 108/105" button + custom values for 4 stages; saving to a new `.bin` with internal checksum recomputation and a `<name>_changes.txt` report |
+| Mini firmware editor | — | "Firmware editor" tab | Open a dump/image (confirmed `x0900001` revision — Z16XEP / D06001 / 12249823 JY / FHWC — opens immediately; other revisions require explicit “at your own risk” confirmation and use the same offsets with a warning in the report) → no raw hex: EGR systems (on/off), E2 (HO2S + catalyst) with colored toggles and statuses from the file; Twinport/EVAP shown as unconfirmed; fan thresholds: "Our profile 108/105" button + custom values for 4 stages; saving to a new `.bin` with internal checksum recomputation and a `<name>_changes.txt` report |
 | Backup | `--backup` (exp. `write`), `program` — live backup | automatically before writing | Before start, write permissions and ≥ 10 MB free space in the backup folder are checked; `program` and the GUI wizard read the actual 491,520-byte ECU image into `backups/<VIN>_<timestamp>.bin` + JSON of `1A 80..9F` identifiers before erasing; after reading — `11 01` → fast init → 0.5 s pause with RX buffer flush; skipping is only via `--skip-live-backup` |
 | Simulator | `--sim` | "Simulator" radio button | virtual CHIPSOFT + 512 KiB demo ECU |
 | Traffic logging | `--log FILE`, `-v` | automatically to `logs/gui_*.log` | full TX/RX to file |
@@ -183,7 +185,8 @@ is printed in the CLI.
   — explicitly select any J2534-1 DLL; without `--dll`, CHIPSOFT is selected, and if CHIPSOFT is absent and exactly
   one J2534 DLL is installed — that one. If there are several DLLs, specify `--dll` or select in the GUI.
 - **Requirements for a third-party adapter**: Windows; a **32-bit** J2534-1 DLL (the Windows build is built on
-  32-bit Python 3.10.11 — a 64-bit DLL will not load), protocol `ISO14230` (K-line, flag
+  32-bit Python 3.10.11 — a 64-bit DLL will not load; for 64-bit DLLs rebuild the package from source
+  with 64-bit Python 3.10 via `packaging/windows/build_portable.py`), protocol `ISO14230` (K-line, flag
   `ISO9141_K_LINE_ONLY`), `PassThruIoctl(FAST_INIT)` (or `--init five` for 5-baud initialization
   if the adapter and ECU support it), a `PASS` filter, preferably `READ_VBATT` and `SET_CONFIG(P1_MAX)`.
   Some adapters require external power/12 V on OBD pin 16 and ground.
@@ -283,9 +286,9 @@ python -m mt35e_flasher postcheck --port COM5 --vin W0L0TEST000000001 \
 <summary>Experimental <code>read</code> / <code>write</code> commands (not for MT35E 2.1)</summary>
 
 These are the standard KWP2000 services `0x23`/`0x35`/`0x36`/`0x34` with ALFID — MT35E 2.1 rejects them
-(NRC `0x12`/`0x11`); the commands are kept for other/bench ECUs and debugging. In the GUI, the
-"KWP2000 (experimental)" tab is hidden behind "Expert mode". Do not use them to read/write MT35E 2.1
-in the car — use `read-mt35e` and `program`.
+(NRC `0x12`/`0x11`); the commands are kept for the simulator/bench ECUs and debugging. In the GUI, the
+"KWP2000 (experimental)" tab is shown in the simulator only and is never shown on a real ECU (even in
+"Expert mode"). Do not use them to read/write MT35E 2.1 in the car — use `read-mt35e` and `program`.
 
 ```bash
 python -m mt35e_flasher read --sim -o demo_512k.bin
@@ -351,7 +354,7 @@ In all commands except `ports`/`gui`, you can use `--sim`. Details for each comm
 
 > **Verified on 02.01.2027** on a real Opel Meriva A 1.6 Z16XEP (Delphi MT35E 2.1, software `x0900001`):
 > FLASH read, `unlock`, `program`, `finish`, and post-check; the engine started after flashing.
-> Flashed candidate `work/x0900001/x0900001_e2_egr_off_fan108_105_480k.bin` (E2 + EGR off +
+> Flashed local candidate `work/x0900001/x0900001_e2_egr_off_fan108_105_480k.bin` (binaries are not included in the repository; E2 + EGR off +
 > fan 108/105 → 112/109 → 114/111 °C; SHA-256 `ba97d2df…64b3`, checksum `36F3`, `31 02 = F401`).
 > All checks are equally mandatory for any other image or software revision.
 
@@ -467,8 +470,8 @@ python -m mt35e_flasher program work/x0900001/x0900001_e2_egr_off_fan108_105_480
    the written values → read DTCs → compare with `dtcs_before` (if a live backup was made).
    New DTCs → `ok=False`; only pre-existing ones → `ok=True` with a note. Result: exit code 0 or 1.
 
-> **Full-cycle time with a live backup in our run — ~70–75 minutes** (backup ~13 min + writing
-> ~54 min + checks). Allow for this time, keep the charger connected, and do not disconnect
+> **Full-cycle time with a live backup in our run — ~65–80 minutes** (backup ~13 min + writing
+> ~53–54 min + checks). Allow for this time, keep the charger connected, and do not disconnect
 > the laptop/adapter. If `program` has already received `31 02` with the correct checksum and stopped at a repeated `27`
 > (`NRC 0x37`) — **do not reflash**, use `finish` (step 7).
 
@@ -518,7 +521,9 @@ python -m mt35e_flasher program work/x0900001/x0900001_e2_egr_off_fan108_105_480
   programs. Recovery — `program --recover` from a fresh (≤ 2 h) valid live backup in
   `backups/` (full erase and write, uses tokens/VIN/Shopcode from the backup if `1A 80`
   does not respond), or stock SPS/stock image, or a programmer. Without a valid backup, `--recover` will not
-  start.
+  start. If the ECU does not respond to `10 85`/`27 01` after a failed erase, or the backup was skipped
+  (`--skip-live-backup`), `--recover` will not help — an external programmer (desoldering AM29BL802CB)
+  or SPS is required.
 - **Verifying what was written**: after `finish`, run `postcheck` (below) or `info`; if in doubt —
   `read-mt35e -o after.bin` (~10–13 min) and compare the SHA-256 with the image file. For our candidate,
   `31 02` already confirmed `F401`.
@@ -873,13 +878,14 @@ Tabs (stages 1–3 and P0/P1/P2 implemented):
   [`docs/screenshots/editor_stock.png`](docs/screenshots/editor_stock.png),
   [`docs/screenshots/editor_custom.png`](docs/screenshots/editor_custom.png).
 * **KWP2000 (experimental)** — legacy experimental read/verify/write using standard
-  KWP2000 services (`0x35/0x36`, `0x23`, `0x34/0x36/0x37`, `0x3D`). With a real adapter, the tab is
-  **hidden by default** and is opened with the “Expert mode” checkbox in “Terminal and log”; in the
-  simulator it is always visible. For MT35E 2.1, reading does not work and writing has not been tested.
+  KWP2000 services (`0x35/0x36`, `0x23`, `0x34/0x36/0x37`, `0x3D`). The tab is shown **in the
+  simulator only**; on a real ECU it is always hidden, even when “Expert mode” is enabled (that mode
+  only disables confirmations for dangerous terminal requests). For MT35E 2.1, reading does not work
+  and writing has not been tested.
 * **Terminal and log** — live log (all TX/RX frames are written to the file, main events to the window),
   sending an arbitrary hex request, `TesterPresent`. Dangerous requests (`27`, `31`, `34–37`, `3B`,
   `11`, `82`, `83`, `10` except `10 85`) require confirmation; “Expert mode” disables
-  confirmations and shows the experimental tab.
+  confirmations for dangerous terminal requests.
 
 Improvement plan and stage status: **[docs/GUI_IMPROVEMENTS.md](docs/GUI_IMPROVEMENTS.md)**.
 

@@ -101,7 +101,8 @@ def scenario_real() -> None:
         app.expert_var.set(True)
         app._on_expert_change()
         app.root.update()
-        assert "KWP2000 (эксперим.)" in _tabs(app), _tabs(app)
+        # Legacy standard-KWP2000 tab must stay hidden on real adapters even in expert mode.
+        assert "KWP2000 (эксперим.)" not in _tabs(app), _tabs(app)
 
         app.expert_var.set(False)
         app._on_expert_change()
@@ -637,6 +638,30 @@ def scenario_editor() -> None:
         assert "Стоковый" in app.editor_fan_profile_var.get()
         fan_vals = [v.get() for pair in app.editor_fan_vars for v in pair]
         assert fan_vals == ["111", "108", "113", "110", "116", "113", "116", "113"], fan_vals
+
+        # Other software revision: confirmation dialog, decline keeps the
+        # current editor, accept opens it in unverified-revision mode.
+        from mt35e_flasher.mt35e import mt35e_fix_calibration_checksum
+        other = bytearray(STOCK.read_bytes())
+        pos = other.find(b"FHWC")
+        assert pos > 0
+        other[pos : pos + 4] = b"ZZZZ"
+        other_bytes = mt35e_fix_calibration_checksum(bytes(other))
+        other_path = Path.cwd() / "other_rev.bin"
+        other_path.write_bytes(other_bytes)
+        prev_editor = app.editor
+        with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(other_path)), \
+             mock.patch("mt35e_flasher.gui.messagebox.askyesno", return_value=False) as ask_no:
+            app._editor_open()
+        app.root.update()
+        assert ask_no.called and app.editor is prev_editor
+        with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(other_path)), \
+             mock.patch("mt35e_flasher.gui.messagebox.askyesno", return_value=True) as ask_yes:
+            app._editor_open()
+        app.root.update()
+        assert ask_yes.called and app.editor is not None and app.editor.unverified_revision
+        assert "ревизия не подтверждена" in app.editor_meta_var.get(), app.editor_meta_var.get()
+        assert "other_rev.bin" in app.editor_file_var.get(), app.editor_file_var.get()
         assert not showerror.called or showerror.call_count == 1  # only the intentional invalid test
     finally:
         _close_app(app, patches)

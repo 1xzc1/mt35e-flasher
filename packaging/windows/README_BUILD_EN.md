@@ -23,7 +23,7 @@ Rebuilt: 02.01.2027 on Windows 8.1, Python 3.10.11 **32-bit**, PyInstaller (oned
   `--lang`.
 
 ## How to rebuild on Windows
-1. Install Python 3.10.11 (32-bit) and `pip install pyinstaller pyserial`.
+1. Install Python 3.10.11 (32-bit) and `pip install pyinstaller pyserial`. For 64-bit J2534 DLLs use 64-bit Python 3.10 x64 — the same `build_portable.py` builds an x64 package (the script prints build bitness and warns about 32-bit).
 2. Place into `C:\mt35e_work\build\`:
    - `gui_entry.py`, `cli_entry.py`, `build_portable.py`, `README_WINDOWS_RU.txt`,
      `README_WINDOWS_EN.txt` from `packaging/windows/`;

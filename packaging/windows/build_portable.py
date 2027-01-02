@@ -14,11 +14,20 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
 
 PY = sys.executable
+BITS = struct.calcsize("P") * 8
+print(f"Build Python: {sys.version.split()[0]} ({BITS}-bit)", flush=True)
+if BITS == 32:
+    print(
+        "[!] 32-bit build: it can load only 32-bit J2534 DLLs. For 64-bit J2534 DLL support "
+        "run this script with 64-bit Python 3.10 (x64 PyInstaller).",
+        flush=True,
+    )
 SRC = r"C:\mt35e-flasher"
 BUILD = r"C:\mt35e_work\build"
 DIST = os.path.join(BUILD, "dist")

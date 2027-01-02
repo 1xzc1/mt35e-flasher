@@ -23,7 +23,7 @@ SHA-256 zip: `c757a0f3b73ebdc0c9e30a7b1dc95555fed5eb5e0f2e3a94e945cf11ef735ac0`
   `--lang`.
 
 ## Как пересобрать на Windows
-1. Установить Python 3.10.11 (32-bit) и `pip install pyinstaller pyserial`.
+1. Установить Python 3.10.11 (32-bit) и `pip install pyinstaller pyserial`. Для сборки под 64-битные J2534 DLL используйте 64-битный Python 3.10 x64 — тот же `build_portable.py` соберёт x64-пакет (скрипт печатает разрядность сборки и предупреждает про 32-bit).
 2. Разложить в `C:\mt35e_work\build\`:
    - `gui_entry.py`, `cli_entry.py`, `build_portable.py`, `README_WINDOWS_RU.txt`,
      `README_WINDOWS_EN.txt` из `packaging/windows/`;

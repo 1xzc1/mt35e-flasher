@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from .compat import is_confirmed_x0900001
 from .firmware import FirmwareError, FirmwareImage, load_firmware
 from .gui_logic import MT35E_STOCK_SHA256
 from .mt35e import (
@@ -75,6 +76,10 @@ _STOCK_EGR_MASKS: dict[int, bytes] = {
 _STOCK_E2_MASKS: dict[int, bytes] = {off: b"\x43\x01" for off in E2_MASK_WORDS}
 
 _EDITED_SUFFIX_RE = re.compile(r"_edited(_\d+)?$")
+
+
+class UnconfirmedRevisionError(FirmwareError):
+    """Image is not the confirmed x0900001 revision; explicit override needed."""
 
 
 # ---------------------------------------------------------------------------
@@ -259,9 +264,23 @@ def delete_fan_profile(name: str, path: str | Path | None = None) -> bool:
 
 
 class FirmwareEditor:
-    """In-memory editor for a 480 KiB MT35E 2.1 image."""
+    """In-memory editor for a 480 KiB MT35E 2.1 image.
 
-    def __init__(self, data: bytes, *, path: str | Path | None = None) -> None:
+    Patch offsets and the calibration-checksum field are confirmed only for the
+    x0900001 revision (tokens Z16XEP / D06001 / 12249823 JY / FHWC).  Other
+    revisions can still be edited, but require an explicit
+    ``allow_unknown_revision=True`` (the GUI asks the user for confirmation):
+    the same offsets are applied to the new image and the report is marked as
+    unverified.
+    """
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        path: str | Path | None = None,
+        allow_unknown_revision: bool = False,
+    ) -> None:
         loaded = bytes(data)
         if len(loaded) != MT35E_PROG_SIZE:
             raise FirmwareError(
@@ -271,6 +290,15 @@ class FirmwareEditor:
             raise FirmwareError(
                 tr(f"маркер 0x{mt35e_calibration_marker(loaded):02X} не равен 0xDC — "
                 "это не образ MT35E 2.1")
+            )
+        self.confirmed_revision = is_confirmed_x0900001(loaded)
+        self.unverified_revision = not self.confirmed_revision
+        if self.unverified_revision and not allow_unknown_revision:
+            raise UnconfirmedRevisionError(
+                tr("образ не опознан как подтверждённая ревизия x0900001 "
+                "(Z16XEP / D06001 / 12249823 JY / FHWC) — смещения патчей и КС "
+                "могут не подходить для другой ревизии ПО; откройте его с явным "
+                "подтверждением (allow_unknown_revision=True / «Всё равно открыть»)")
             )
         self.loaded_bytes = loaded
         self.path: str | None = str(path) if path is not None else None
@@ -497,6 +525,13 @@ class FirmwareEditor:
         lines: list[str] = [
             tr("Отчёт об изменениях MT35E Flasher"),
             tr(f"Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}"),
+        ]
+        if self.unverified_revision:
+            lines.append(
+                tr("ВНИМАНИЕ: образ не опознан как подтверждённая ревизия x0900001 — "
+                "применены смещения x0900001 (EGR/E2/вентилятор/КС); проверьте результат на ЭБУ!")
+            )
+        lines += [
             tr(f"Исходный файл: {self.path or tr('(не указан)')}"),
             tr(f"Сохранённый файл: {saved or tr('(не указан)')}"),
             tr(f"Размер: {len(after)} байт"),

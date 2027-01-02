@@ -11,7 +11,6 @@ from mt35e_flasher.mt35e import (
     MT35E_CAL_CHECKSUM_MARKER_OFFSET,
     MT35E_DEFAULT_SHOPCODE,
     MT35E_PROG_BLOCKS,
-    MT35E_PROG_KEY,
     MT35E_PROG_SEED,
     MT35E_PROG_SIZE,
     FlashError,
@@ -45,7 +44,6 @@ class MT35EHelpersTests(unittest.TestCase):
     def test_security_key_known_seed(self):
         self.assertEqual(mt35e_security_key(0x1E31), b"\x4B\xF8")
         self.assertEqual(MT35E_PROG_SEED, 0x1E31)
-        self.assertEqual(MT35E_PROG_KEY, b"\x4B\xF8")
         # Algorithm 0x0C: key = ~(bswap16(seed) + 0x82E9) & 0xFFFF
         self.assertEqual(mt35e_security_key(0x0000), bytes.fromhex("7D16"))
         self.assertEqual(mt35e_security_key(0x1234), bytes.fromhex("4904"))

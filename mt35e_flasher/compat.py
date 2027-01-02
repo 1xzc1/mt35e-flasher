@@ -27,6 +27,11 @@ IMAGE_CATALOG_ENTRIES = 8
 IMAGE_DESCRIPTOR_SIZE = 8
 IMAGE_TC_BASE = 0xA0008000
 IMAGE_TOKEN_TYPE = 6
+# Identity tokens of the one calibration revision confirmed on a real ECU
+# (x0900001: Z16XEP / D06001 / 12249823 JY / FHWC).  Patch offsets in
+# editor.py and the calibration-checksum field are confirmed only for this
+# image; other MT35E 2.1 revisions require explicit user confirmation.
+CONFIRMED_X0900001_TOKENS: tuple[str, ...] = ("Z16XEP", "D06001", "12249823 JY", "FHWC")
 
 
 @dataclass(frozen=True)
@@ -177,3 +182,14 @@ def check_software_compat(image: bytes, ident_80: bytes) -> SoftwareCompat:
         matched=tuple(matched),
         missing=tuple(missing),
     )
+
+
+def is_confirmed_x0900001(image: bytes) -> bool:
+    """Return True only for the confirmed x0900001 calibration identity.
+
+    The catalogue tokens are read from the image itself; this is a safety
+    guard for revision-specific patch offsets and checksum fields, not proof
+    of bitwise equality.
+    """
+    values = {t.value.upper() for t in parse_image_identity(image).tokens}
+    return all(tok.upper() in values for tok in CONFIRMED_X0900001_TOKENS)

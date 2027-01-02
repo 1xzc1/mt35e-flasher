@@ -68,8 +68,7 @@ MT35E_PROG_BASE = 0xA08000          # start address sent in each 0x36 block
 MT35E_PROG_SIZE = 491520            # 0x78000 bytes (0xA08000..0xA7FFFF)
 MT35E_PROG_BLOCK_SIZE = 250         # data bytes per TransferData (0x36) block
 MT35E_PROG_BLOCKS = (MT35E_PROG_SIZE + MT35E_PROG_BLOCK_SIZE - 1) // MT35E_PROG_BLOCK_SIZE
-MT35E_PROG_SEED = 0x1E31            # seed observed on the real ECU (27 01)
-MT35E_PROG_KEY = bytes((0x4B, 0xF8))  # 27 02 key accepted by the real ECU
+MT35E_PROG_SEED = 0x1E31            # seed observed on the real ECU 27 01 (not used for the key)
 MT35E_SECURITY_ALGO = 0x0C          # SPS script "27 0c": algorithm selector 0x0C
 MT35E_SECURITY_CONST = 0x82E9       # constant of algorithm 0x0C (see mt35e_security_key)
 # Minimum pause after the 11 01 reset before the repeated 27 01/02 sequence.
@@ -499,8 +498,9 @@ def mt35e_unlock(
 ) -> bytes:
     """Safe non-destructive probe: 10 85 + 27 01/02 + optional 11 01 reset.
 
-    Uses the key captured from SPS; refuses unknown seeds.  Does not call any
-    routine that erases or writes memory.
+    Computes the 27 02 key dynamically for every 16-bit seed with the SPS
+    algorithm 0x0C (no hard-coded key).  Does not call any routine that erases
+    or writes memory.
     """
     old_long = client.long_format
     client.long_format = True
@@ -978,7 +978,7 @@ def mt35e_program_flash(
         client.auto_recover = False
         _prog_step(step, tr("Сессия 10 85 — выполнено"))
 
-        # 2. Security access: seed 1E 31 -> key 4B F8.
+        # 2. Security access: key computed dynamically from the received seed.
         resp = client.request(b"\x27\x01", timeout_ms=step_timeout_ms)
         if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
             raise KwpProtocolError(tr(f"27 01: неожиданный ответ {format_hex(resp)}"), resp)

@@ -12,6 +12,7 @@ from mt35e_flasher.editor import (
     FAN_PRESET_RAW,
     FAN_STOCK_RAW,
     FirmwareEditor,
+    UnconfirmedRevisionError,
     default_edited_path,
     default_fan_profiles_path,
     delete_fan_profile,
@@ -53,6 +54,34 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(ed.sum16, 0x133E)
         stages = [(s.on_c, s.off_c) for s in ed.fan_stages()]
         self.assertEqual(stages, [(111, 108), (113, 110), (116, 113), (116, 113)])
+
+    def test_editor_rejects_other_software_revision(self):
+        # Patch offsets are confirmed only for x0900001 (FHWC/D06001/...).
+        other = bytearray(self.stock)
+        idx = other.find(b"FHWC")
+        self.assertGreater(idx, 0)
+        other[idx : idx + 4] = b"ZZZZ"
+        other = mt35e_fix_calibration_checksum(bytes(other))
+        with self.assertRaises(UnconfirmedRevisionError):
+            FirmwareEditor(other)
+
+    def test_editor_allows_other_revision_with_explicit_override(self):
+        other = bytearray(self.stock)
+        idx = other.find(b"FHWC")
+        other[idx : idx + 4] = b"ZZZZ"
+        other = mt35e_fix_calibration_checksum(bytes(other))
+        ed = FirmwareEditor(other, allow_unknown_revision=True)
+        self.assertFalse(ed.confirmed_revision)
+        self.assertTrue(ed.unverified_revision)
+        ed.set_egr(False)
+        self.assertIs(ed.egr_state().enabled, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "other_rev_edited.bin"
+            ed.save_as(out)
+            report = out.with_name("other_rev_edited_changes.txt").read_text(encoding="utf-8")
+            saved = out.read_bytes()
+        self.assertIn("не опознан как подтверждённая ревизия x0900001", report)
+        self.assertTrue(mt35e_verify_calibration_checksum(saved))
 
     def test_patched_detection(self):
         if self.combo is None:
