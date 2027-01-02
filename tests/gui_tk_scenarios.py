@@ -16,10 +16,28 @@ from mt35e_flasher.gui_logic import MT35E_STOCK_SHA256
 
 ROOT = Path(__file__).resolve().parents[1]
 STOCK = ROOT / "incoming" / "dumps" / "MT35E_2.1_stock_2026-12-31.bin"
+COMBO_SRC = ROOT / "work" / "x0900001" / "x0900001_e2_egr_off_fan108_105_480k.bin"
 
 
 class _Skip(Exception):
     pass
+
+
+def _require_stock() -> None:
+    if not STOCK.exists():
+        raise _Skip(
+            "стоковый образ отсутствует: проприетарные бинарники не входят в репозиторий "
+            "(локальный файл incoming/dumps/MT35E_2.1_stock_2026-12-31.bin)"
+        )
+
+
+def _require_editor_fixtures() -> None:
+    _require_stock()
+    if not COMBO_SRC.exists():
+        raise _Skip(
+            "комбо-образ отсутствует: проприетарные бинарники не входят в репозиторий "
+            "(локальный файл work/x0900001/x0900001_e2_egr_off_fan108_105_480k.bin)"
+        )
 
 
 def _open_app(sim: bool, initial_tab: str | None = None):
@@ -129,6 +147,7 @@ def scenario_sim() -> None:
         assert app.btn_program.cget("style") == "SimWrite.TButton", app.btn_program.cget("style")
         assert str(app.btn_unlock.cget("state")) == "disabled"
         assert str(app.btn_image_check.cget("state")) == "normal"
+        _require_stock()
         if STOCK.exists():
             app.image_path_var.set(str(STOCK))
             app._do_image_check()
@@ -137,8 +156,7 @@ def scenario_sim() -> None:
             assert "133E" in text, text
             assert "совпадает со стоковым образом" in text, text
 
-        if not STOCK.exists():
-            raise AssertionError("стоковый дамп отсутствует")
+        _require_stock()
         app.image_path_var.set(str(STOCK))
 
         # --- connect to simulator ---
@@ -304,8 +322,7 @@ def scenario_wizard() -> None:
         assert str(app.btn_program.cget("state")) == "disabled"
         assert app.prog_check_buttons[0].instate(["disabled"])
 
-        if not STOCK.exists():
-            raise AssertionError("стоковый дамп отсутствует")
+        _require_stock()
         app.image_path_var.set(str(STOCK))
         app._do_image_check()
         app.root.update()
@@ -438,8 +455,7 @@ def scenario_openfix() -> None:
         assert app.prog_shopcode_var.get() == "T123456789", app.prog_shopcode_var.get()
         assert "автоматически" in app.prog_shopcode_hint_var.get(), app.prog_shopcode_hint_var.get()
 
-        if not STOCK.exists():
-            raise AssertionError("стоковый дамп отсутствует")
+        _require_stock()
 
         # Selecting a valid image in the file dialog immediately runs the local check.
         with mock.patch("mt35e_flasher.gui.filedialog.askopenfilename", return_value=str(STOCK)):
@@ -484,9 +500,8 @@ def scenario_openfix() -> None:
 
 
 def scenario_editor() -> None:
-    combo_src = ROOT / "work" / "x0900001" / "x0900001_e2_egr_off_fan108_105_480k.bin"
-    if not STOCK.exists() or not combo_src.exists():
-        raise AssertionError("стоковый или комбо-образ отсутствует")
+    _require_editor_fixtures()
+    combo_src = COMBO_SRC
     app, patches, mocks = _open_app(sim=True)
     showerror = mocks[0]
     try:
@@ -757,8 +772,7 @@ def scenario_j2534_select() -> None:
 def scenario_backup_gui() -> None:
     from mt35e_flasher.firmware import load_firmware
 
-    if not STOCK.exists():
-        raise AssertionError("стоковый дамп отсутствует")
+    _require_stock()
     app, patches, mocks = _open_app(sim=True)
     showerror = mocks[0]
     try:
@@ -869,8 +883,7 @@ def scenario_recovery_gui() -> None:
     from mt35e_flasher.session import open_sim
     from mt35e_flasher.sim import SimulatedMT35EEcu
 
-    if not STOCK.exists():
-        raise AssertionError("стоковый дамп отсутствует")
+    _require_stock()
     data = STOCK.read_bytes()
     tmp_ecu = SimulatedMT35EEcu()
     tmp_session = open_sim(ecu=tmp_ecu)
@@ -1048,6 +1061,7 @@ def scenario_wizard_en() -> None:
     import re
     from mt35e_flasher.i18n import set_language
 
+    _require_stock()
     set_language("en")
     app, patches, mocks = _open_app(sim=True)
     showerror, showinfo, askyesno = mocks[0], mocks[1], mocks[3]
