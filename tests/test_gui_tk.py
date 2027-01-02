@@ -86,6 +86,15 @@ class TkGuiStage1Tests(unittest.TestCase):
     def test_gui_recovery_mode_with_fresh_backup(self):
         self._run_scenario("recovery_gui")
 
+    def test_gui_english_interface_has_no_russian_leftovers(self):
+        self._run_scenario("language_en")
+
+    def test_gui_language_toggle_saves_setting_and_relaunches(self):
+        self._run_scenario("language_toggle")
+
+    def test_gui_english_program_wizard_flow(self):
+        self._run_scenario("wizard_en")
+
 
 if __name__ == "__main__":
     unittest.main()

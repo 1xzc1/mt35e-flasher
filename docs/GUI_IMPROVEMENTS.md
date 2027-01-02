@@ -274,7 +274,7 @@
 ## 8. Связанные документы
 
 - [USER_GUIDE.md](USER_GUIDE.md) — руководство пользователя (CLI, GUI, протокол, дампы, симулятор).
-- `../README.md` — краткое описание и быстрый старт.
+- `../README_RU.md` / `../README_EN.md` — краткое описание, быстрый старт и полный гайд по прошивке (RU/EN).
 - `../SESSION_STATE.md` — технический журнал, логи и детали расследований.
 - `../mt35e_flasher/gui.py` — текущая реализация GUI.
 - `../mt35e_flasher/gui_logic.py` — GUI-независимая логика этапа 1.
@@ -667,3 +667,32 @@
   `test_finish_real_blocks_default_shopcode_before_connecting`, `test_parse_dtc_code_roundtrip`,
   `test_cli_postcheck_sim_with_baseline_passes`, `test_cli_postcheck_sim_without_baseline_flags_dtcs`,
   `test_cli_postcheck_sim_rejects_bad_dtc_code`.
+
+## 20. Двуязычный интерфейс RU/EN и переключатель языка (выполнено)
+
+- **`i18n.py`** — рантайм-локализация: русский текст в коде — исходный; `tr()` в режиме `en`
+  ищет точное совпадение в каталоге `i18n_en.py`, затем — шаблон f-строки с плейсхолдерами
+  `{0}`, `{1}` (регулярное выражение, более длинные шаблоны приоритетнее); при отсутствии перевода
+  строка остаётся русской. Язык хранится в `_LANGUAGE`, `settings.json` (каталог данных,
+  `.gitignore`), переменная `MT35E_LANG`/`MT35E_LANGUAGE` имеет приоритет при старте.
+- **Каталог `i18n_en.py`:** 823 точных строки + 474 шаблона (GUI, CLI, `gui_logic`, `postcheck`,
+  `live`, `mt35e`, `backup`, `recovery`, `compat`, `editor`, `session`, `kwp`, `firmware`,
+  `transport`, `chipsoft`, `j2534`, `power`); модульные константы (`J2534_AUTO_LABEL`,
+  `PROGRAM_CHECKLIST_ITEMS`, `DONATION_TEXT`, `LIVE_CHANNELS`, `EPILOG`, заголовок Live-таблицы)
+  переводятся в местах использования.
+- **GUI:** кнопка **«🌐 English / 🌐 Русский»** в шапке; `_on_language_toggle()` сохраняет язык в
+  `settings.json`, выставляет `relaunch_requested` и закрывает окно; `run_gui()` в цикле создаёт
+  новое окно на новом языке (сохраняя sim/port/вкладку). Если адаптер подключён — подтверждение и
+  отключение; во время операции — предупреждение. В английском режиме проверено отсутствие
+  кириллицы во всех статических виджетах, `StringVar` и полном sim-мастере прошивки.
+- **CLI:** глобальный `--lang ru|en` (извлекается до сборки парсера, чтобы перевести `--help` и
+  epilog; работает в любом месте строки, включая `--lang=en`), `MT35E_LANG`; `cmd_gui` передаёт
+  язык в `run_gui`; `gui_entry.py` (Windows exe) понимает `--lang`.
+- **Тесты:** `tests/test_i18n.py` (16 тестов: каталог, шаблоны, fallback, язык по умолчанию,
+  `settings.json`, приоритет env, CLI `--lang`/`MT35E_LANG`, ошибки); новые Tk-сценарии
+  `language_en` (нет русских остатков в английском GUI), `language_toggle` (кнопка сохраняет
+  настройку и перезапускает окно), `wizard_en` (полный sim-мастер и пост-проверка на английском
+  без кириллицы). Итого **271 тест** (macOS `Ran 271 tests — OK (skipped=1)`, Windows 8.1 32-bit
+  `Ran 271 tests — OK (skipped=3)`).
+- **Документация:** README разделён на `README_RU.md` / `README_EN.md` (+ `README.md` — индекс),
+  README-файлы Windows-пакета/сборки/кандидатов — на пары `*_RU` / `*_EN`.

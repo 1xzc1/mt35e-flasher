@@ -1,6 +1,7 @@
 """Prevent Windows from sleeping during long K-line operations."""
 
 from __future__ import annotations
+from .i18n import tr
 
 import ctypes
 import logging
@@ -22,7 +23,7 @@ def _set_execution_state(flags: int) -> bool:
         previous = ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint32(flags))
         return int(previous) != 0
     except Exception as exc:  # noqa: BLE001
-        log.warning("SetThreadExecutionState не сработал: %s", exc)
+        log.warning(tr("SetThreadExecutionState не сработал: %s"), exc)
         return False
 
 
@@ -35,10 +36,10 @@ def keep_awake() -> Iterator[bool]:
     """
     active = _set_execution_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
     if active:
-        log.info("Блокировка сна Windows включена на время длительной операции")
+        log.info(tr("Блокировка сна Windows включена на время длительной операции"))
     try:
         yield active
     finally:
         if active:
             _set_execution_state(ES_CONTINUOUS)
-            log.info("Блокировка сна Windows снята")
+            log.info(tr("Блокировка сна Windows снята"))

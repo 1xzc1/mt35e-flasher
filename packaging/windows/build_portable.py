@@ -3,7 +3,8 @@
 
 Expected layout before running (this script is copied to C:\\mt35e_work\\build by the
 deployment helper):
-  C:\\mt35e_work\\build\\gui_entry.py, cli_entry.py, README_WINDOWS.txt, build_portable.py
+  C:\\mt35e_work\\build\\gui_entry.py, cli_entry.py, README_WINDOWS_RU.txt,
+  README_WINDOWS_EN.txt, build_portable.py
   C:\\mt35e_work\\build\\files\\... (stock + candidates + reports)
   C:\\mt35e-flasher\\mt35e_flasher\\... (source)
 """
@@ -56,6 +57,8 @@ def build(name: str, entry: str, windowed: bool) -> None:
         "serial",
         "--hidden-import",
         "serial.tools.list_ports",
+        "--hidden-import",
+        "mt35e_flasher.i18n_en",
         "--exclude-module",
         "pytest",
         # Local build-time shopcode/donation override must never be embedded
@@ -115,7 +118,7 @@ def main() -> None:
     if os.path.isdir(files_src):
         shutil.copytree(files_src, os.path.join(OUT, "FILES"))
 
-    for fn in ("README_WINDOWS.txt",):
+    for fn in ("README_WINDOWS_RU.txt", "README_WINDOWS_EN.txt"):
         shutil.copy2(os.path.join(BUILD, fn), os.path.join(OUT, fn))
     lic = os.path.join(SRC, "LICENSE")
     if os.path.isfile(lic):

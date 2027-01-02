@@ -10,6 +10,7 @@ The wire protocol was documented by the open-source ``chipsoft-j2534`` project
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import logging
 import struct
@@ -179,7 +180,7 @@ class ChipSoftDevice:
             self._closed = True
             raise AdapterError(
                 c.STATUS_INCOMPATIBLE_FIRMWARE,
-                f"{self.info!r} (нужна прошивка адаптера 1.5.x; перепрошейте адаптер в J2534-режим)",
+                tr(f"{self.info!r} (нужна прошивка адаптера 1.5.x; перепрошейте адаптер в J2534-режим)"),
             )
 
     def _read_exact(self, size: int, deadline: float, what: str) -> bytes:
@@ -198,7 +199,7 @@ class ChipSoftDevice:
             except TransportError:
                 raise
             except Exception as exc:
-                raise TransportError(f"Ошибка чтения из порта адаптера: {exc}") from exc
+                raise TransportError(tr(f"Ошибка чтения из порта адаптера: {exc}")) from exc
             if chunk:
                 buf.extend(chunk)
             else:
@@ -208,14 +209,14 @@ class ChipSoftDevice:
     def request(self, command: int, payload: bytes = b"", timeout: float = BASE_TIMEOUT) -> bytes:
         """Send one command frame and return the reply payload."""
         with self._io_lock:
-            what = f"команда {command:#06x}"
+            what = tr(f"команда {command:#06x}")
             wire_log.debug("TX %#06x len=%d  %s", command, len(payload), payload.hex(" "))
             try:
                 self.port.write(frame(command, payload))
             except TransportError:
                 raise
             except Exception as exc:
-                raise TransportError(f"Ошибка записи в порт адаптера: {exc}") from exc
+                raise TransportError(tr(f"Ошибка записи в порт адаптера: {exc}")) from exc
             deadline = time.monotonic() + timeout
             header = self._read_exact(8, deadline, what)
             code, length, status, got_sum = struct.unpack("<HHHH", header)
@@ -227,14 +228,14 @@ class ChipSoftDevice:
                 except Exception:
                     pass
                 raise TransportError(
-                    f"{what}: ответ на чужую команду {code:#06x} — сбросьте адаптер (переподключите USB)",
+                    tr(f"{what}: ответ на чужую команду {code:#06x} — сбросьте адаптер (переподключите USB)"),
                     code=c.J2534_ERR_FAILED,
                 )
             if status != 0:
                 raise AdapterError(status, what)
             if checksum16(body) != got_sum:
                 raise TransportError(
-                    f"{what}: неверная контрольная сумма ответа адаптера", code=c.J2534_ERR_FAILED
+                    tr(f"{what}: неверная контрольная сумма ответа адаптера"), code=c.J2534_ERR_FAILED
                 )
             if not reply_len_ok(command, body):
                 raise AdapterError(c.STATUS_BAD_LENGTH, what)
@@ -274,7 +275,7 @@ class ChipSoftDevice:
 
     def summary(self) -> str:
         fw = self.firmware_version()
-        extra = f", прошивка {fw}" if fw else ""
+        extra = tr(f", прошивка {fw}") if fw else ""
         return f"{self.info or 'CHIPSOFT'} [{self.model}{extra}]"
 
     def battery_mv(self) -> int:

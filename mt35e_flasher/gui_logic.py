@@ -5,6 +5,7 @@ the future programming wizard.
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import gzip
 import hashlib
@@ -81,51 +82,51 @@ class ImageReport:
         return bool(self.cal_checksum_ok and self.cal_marker_ok)
 
     def lines(self) -> list[str]:
-        size_txt = f"{self.size} байт ({self.size:#x})"
+        size_txt = tr(f"{self.size} байт ({self.size:#x})")
         if self.is_prog_size:
-            size_txt += f" — ✓ ровно {MT35E_PROG_SIZE} байт (0x78000)"
+            size_txt += tr(f" — ✓ ровно {MT35E_PROG_SIZE} байт (0x78000)")
         else:
-            size_txt += f" — ✗ нужен образ {MT35E_PROG_SIZE} байт (0x78000) для прошивки MT35E"
+            size_txt += tr(f" — ✗ нужен образ {MT35E_PROG_SIZE} байт (0x78000) для прошивки MT35E")
         out = [
-            f"Файл    : {self.path}",
-            f"Размер  : {size_txt}",
+            tr(f"Файл    : {self.path}"),
+            tr(f"Размер  : {size_txt}"),
             f"SHA-256 : {self.sha256}",
             f"MD5     : {self.md5}",
             f"CRC32   : {self.crc32:08X}",
-            f"sum16   : {self.sum16:04X}  (контрольная сумма ЭБУ, рутина 31 02)",
+            tr(f"sum16   : {self.sum16:04X}  (контрольная сумма ЭБУ, рутина 31 02)"),
         ]
         if self.compressed:
-            out.insert(1, "Формат  : gzip (.bin1) — распакован")
+            out.insert(1, tr("Формат  : gzip (.bin1) — распакован"))
         if self.is_prog_size and self.cal_checksum_stored is not None:
             if self.cal_marker_ok is False:
                 out.append(
-                    f"Внутр.КС: ✗ маркер 0x{self.cal_marker:02X} по смещению 0x70002 "
-                    f"(ожидается 0x{MT35E_CAL_CHECKSUM_MARKER:02X}) — формат не MT35E 2.1"
+                    tr(f"Внутр.КС: ✗ маркер 0x{self.cal_marker:02X} по смещению 0x70002 "
+                    f"(ожидается 0x{MT35E_CAL_CHECKSUM_MARKER:02X}) — формат не MT35E 2.1")
                 )
             elif self.cal_checksum_ok:
                 out.append(
-                    f"Внутр.КС: {self.cal_checksum_stored:04X} ✓ (поле 0x70000 LE, "
-                    "сумма 16-битных слов всего образа кроме поля КС; маркер 0xDC)"
+                    tr(f"Внутр.КС: {self.cal_checksum_stored:04X} ✓ (поле 0x70000 LE, "
+                    "сумма 16-битных слов всего образа кроме поля КС; маркер 0xDC)")
                 )
             else:
                 out.append(
-                    f"Внутр.КС: ✗ в файле {self.cal_checksum_stored:04X}, расчёт {self.cal_checksum_calc:04X} "
-                    "— исправить: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin"
+                    tr(f"Внутр.КС: ✗ в файле {self.cal_checksum_stored:04X}, расчёт {self.cal_checksum_calc:04X} "
+                    "— исправить: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin")
                 )
         elif self.is_prog_size:
             # Report constructed manually without checksum details.
-            out.append("Внутр.КС: ? не проверялась")
+            out.append(tr("Внутр.КС: ? не проверялась"))
         if self.is_stock:
             out.append(
-                f"Эталон  : ✓ совпадает со стоковым образом SPS ({MT35E_STOCK_FILENAME}, sum16 {MT35E_STOCK_SUM16:04X})"
+                tr(f"Эталон  : ✓ совпадает со стоковым образом SPS ({MT35E_STOCK_FILENAME}, sum16 {MT35E_STOCK_SUM16:04X})")
             )
         else:
             out.append(
-                "Эталон  : ✗ отличается от стокового образа SPS "
-                f"(ожидался SHA-256 {MT35E_STOCK_SHA256[:16]}…)"
+                tr("Эталон  : ✗ отличается от стокового образа SPS "
+                f"(ожидался SHA-256 {MT35E_STOCK_SHA256[:16]}…)")
             )
         for warning in self.warnings:
-            out.append(f"Внимание: {warning}")
+            out.append(tr(f"Внимание: {warning}"))
         return out
 
 
@@ -154,16 +155,16 @@ def inspect_image_file(path: str | Path) -> ImageReport:
     """Inspect a .bin/.hex image or a gzip-compressed SPS cache file (.bin1)."""
     p = Path(path).expanduser()
     if not p.exists():
-        raise FirmwareError(f"файл не найден: {p}")
+        raise FirmwareError(tr(f"файл не найден: {p}"))
     raw = p.read_bytes()
     compressed = raw[:2] == _GZIP_MAGIC
     if compressed:
         try:
             data = gzip.decompress(raw)
         except OSError as exc:
-            raise FirmwareError(f"{p}: не удалось распаковать gzip: {exc}") from exc
+            raise FirmwareError(tr(f"{p}: не удалось распаковать gzip: {exc}")) from exc
         if not data:
-            raise FirmwareError(f"{p}: пустой gzip-файл")
+            raise FirmwareError(tr(f"{p}: пустой gzip-файл"))
     else:
         data = load_firmware(p).data
 
@@ -178,7 +179,7 @@ def inspect_image_file(path: str | Path) -> ImageReport:
     cal_stored = cal_calc = cal_marker = None
     if not is_prog_size:
         warnings.append(
-            f"размер {format_size(size)} не равен {MT35E_PROG_SIZE} байт — для program и pre-flight не подходит"
+            tr(f"размер {format_size(size)} не равен {MT35E_PROG_SIZE} байт — для program и pre-flight не подходит")
         )
     else:
         cal_stored = mt35e_stored_calibration_checksum(data)
@@ -186,21 +187,21 @@ def inspect_image_file(path: str | Path) -> ImageReport:
         cal_marker = mt35e_calibration_marker(data)
         if cal_marker != MT35E_CAL_CHECKSUM_MARKER:
             warnings.append(
-                f"маркер калибровочного блока 0x{cal_marker:02X} по смещению 0x70002 "
-                f"не равен 0x{MT35E_CAL_CHECKSUM_MARKER:02X}: формат не MT35E 2.1"
+                tr(f"маркер калибровочного блока 0x{cal_marker:02X} по смещению 0x70002 "
+                f"не равен 0x{MT35E_CAL_CHECKSUM_MARKER:02X}: формат не MT35E 2.1")
             )
         elif cal_stored != cal_calc:
             warnings.append(
-                f"внутренняя контрольная сумма не совпадает: в файле {cal_stored:04X}, "
-                f"расчёт {cal_calc:04X} — исправить: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin"
+                tr(f"внутренняя контрольная сумма не совпадает: в файле {cal_stored:04X}, "
+                f"расчёт {cal_calc:04X} — исправить: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin")
             )
         if not is_stock:
             warnings.append(
-                "образ отличается от стокового SPS: модифицированный образ"
+                tr("образ отличается от стокового SPS: модифицированный образ")
                 + (
-                    "; внутренняя КС верна"
+                    tr("; внутренняя КС верна")
                     if cal_marker == MT35E_CAL_CHECKSUM_MARKER and cal_stored == cal_calc
-                    else "; внутренняя КС/маркер требуют исправления"
+                    else tr("; внутренняя КС/маркер требуют исправления")
                 )
             )
     return ImageReport(
@@ -257,91 +258,91 @@ def build_preflight_report(
 
     if image is None:
         ok = False
-        lines.append(f"✗ Образ: {image_error or 'файл образа не выбран'}")
+        lines.append(tr(f"✗ Образ: {image_error or tr('файл образа не выбран')}"))
     elif not image.is_prog_size:
         ok = False
         lines.append(
-            f"✗ Образ: {image.size} байт, нужен ровно {MT35E_PROG_SIZE} байт (0x78000), "
-            f"диапазон {MT35E_PROG_BASE:#x}..{MT35E_PROG_BASE + MT35E_PROG_SIZE - 1:#x}"
+            tr(f"✗ Образ: {image.size} байт, нужен ровно {MT35E_PROG_SIZE} байт (0x78000), "
+            f"диапазон {MT35E_PROG_BASE:#x}..{MT35E_PROG_BASE + MT35E_PROG_SIZE - 1:#x}")
         )
     else:
-        kind = "стоковый образ SPS" if image.is_stock else "модифицированный образ (не совпадает со стоком)"
+        kind = tr("стоковый образ SPS") if image.is_stock else tr("модифицированный образ (не совпадает со стоком)")
         lines.append(
-            f"✓ Образ: {image.size} байт, {MT35E_PROG_BLOCKS} блоков по 250 байт, "
-            f"sum16 {image.sum16:04X}, SHA-256 {image.sha256[:16]}… — {kind}"
+            tr(f"✓ Образ: {image.size} байт, {MT35E_PROG_BLOCKS} блоков по 250 байт, "
+            f"sum16 {image.sum16:04X}, SHA-256 {image.sha256[:16]}… — {kind}")
         )
         if image.internal_checksum_valid is False:
             ok = False
             if image.cal_marker_ok is False:
                 lines.append(
-                    f"✗ Внутренняя КС: маркер 0x{image.cal_marker:02X} по смещению 0x70002 "
-                    f"(ожидается 0x{MT35E_CAL_CHECKSUM_MARKER:02X}) — образ не MT35E 2.1"
+                    tr(f"✗ Внутренняя КС: маркер 0x{image.cal_marker:02X} по смещению 0x70002 "
+                    f"(ожидается 0x{MT35E_CAL_CHECKSUM_MARKER:02X}) — образ не MT35E 2.1")
                 )
             else:
                 lines.append(
-                    f"✗ Внутренняя КС: в файле {image.cal_checksum_stored:04X}, "
+                    tr(f"✗ Внутренняя КС: в файле {image.cal_checksum_stored:04X}, "
                     f"расчёт {image.cal_checksum_calc:04X} — исправьте: "
-                    "python -m mt35e_flasher checksum FILE --fix -o FIXED.bin"
+                    "python -m mt35e_flasher checksum FILE --fix -o FIXED.bin")
                 )
         elif image.internal_checksum_valid:
             lines.append(
-                f"✓ Внутренняя КС: {image.cal_checksum_stored:04X} (поле 0x70000, маркер 0xDC) — верна"
+                tr(f"✓ Внутренняя КС: {image.cal_checksum_stored:04X} (поле 0x70000, маркер 0xDC) — верна")
             )
             if not image.is_stock:
                 lines.append(
-                    "  Внимание: образ модифицированный; прошейте его только если уверены в изменениях."
+                    tr("  Внимание: образ модифицированный; прошейте его только если уверены в изменениях.")
                 )
         else:
-            lines.append("? Внутренняя КС: не проверялась (нет данных)")
+            lines.append(tr("? Внутренняя КС: не проверялась (нет данных)"))
 
     if voltage_mv is None or voltage_mv <= 0:
         ok = False
         detail = f" ({voltage_warning})" if voltage_warning else ""
-        lines.append(f"✗ Питание: не удалось измерить напряжение{detail}")
+        lines.append(tr(f"✗ Питание: не удалось измерить напряжение{detail}"))
     elif voltage_mv < 10_500:
         ok = False
         extra = f" ({voltage_warning})" if voltage_warning else ""
         lines.append(
-            f"✗ Питание: {voltage_mv / 1000:.2f} В — ниже 10.5 В, прошивка запрещена{extra}"
+            tr(f"✗ Питание: {voltage_mv / 1000:.2f} В — ниже 10.5 В, прошивка запрещена{extra}")
         )
     else:
-        extra = f"; предупреждение: {voltage_warning}" if voltage_warning else ""
-        lines.append(f"✓ Питание: {voltage_mv / 1000:.2f} В (порог 10.5 В){extra}")
+        extra = tr(f"; предупреждение: {voltage_warning}") if voltage_warning else ""
+        lines.append(tr(f"✓ Питание: {voltage_mv / 1000:.2f} В (порог 10.5 В){extra}"))
 
     if ecu_error:
         ok = False
-        lines.append(f"✗ ЭБУ: ошибка идентификации: {ecu_error}")
+        lines.append(tr(f"✗ ЭБУ: ошибка идентификации: {ecu_error}"))
     elif ecu_is_mt35e:
         extra = f"; {ecu_summary}" if ecu_summary else ""
         if vin:
             extra += f"; VIN {vin}"
-        lines.append(f"✓ ЭБУ: опознан как MT35E/Delphi{extra}")
+        lines.append(tr(f"✓ ЭБУ: опознан как MT35E/Delphi{extra}"))
     else:
         ok = False
         extra = f" ({ecu_summary})" if ecu_summary else ""
-        lines.append(f"✗ ЭБУ: не опознан как MT35E/Delphi{extra}")
+        lines.append(tr(f"✗ ЭБУ: не опознан как MT35E/Delphi{extra}"))
     if shopcode:
-        date_txt = f"; дата программирования {prog_date}" if prog_date else ""
+        date_txt = tr(f"; дата программирования {prog_date}") if prog_date else ""
         lines.append(f"✓ Shopcode (1A 80): {shopcode}{date_txt}")
     elif ecu_is_mt35e:
-        lines.append("? Shopcode: не найден в ответе 1A 80")
+        lines.append(tr("? Shopcode: не найден в ответе 1A 80"))
 
     if software_compat is not None:
         lines.extend(software_compat.lines())
         if not software_compat.ok:
             ok = False
 
-    lines.append("☐ SPS/Tech2Win закрыты — проверьте вручную")
+    lines.append(tr("☐ SPS/Tech2Win закрыты — проверьте вручную"))
     lines.append(
-        "☐ Зажигание ON, двигатель не запущен; питание 13.8–14.2 В (зарядное устройство) — проверьте вручную"
+        tr("☐ Зажигание ON, двигатель не запущен; питание 13.8–14.2 В (зарядное устройство) — проверьте вручную")
     )
     if ok:
         lines.append(
-            "Итог: безопасные проверки пройдены. Откройте вкладку «Мастер прошивки (step-by-step)», "
-            "отметьте чек-лист и введите PROGRAM."
+            tr("Итог: безопасные проверки пройдены. Откройте вкладку «Мастер прошивки (step-by-step)», "
+            "отметьте чек-лист и введите PROGRAM.")
         )
     else:
-        lines.append("Итог: не всё готово — исправьте пункты с ✗.")
+        lines.append(tr("Итог: не всё готово — исправьте пункты с ✗."))
     return PreflightReport(
         ok=ok,
         lines=tuple(lines),
@@ -372,59 +373,59 @@ def terminal_guard(req: bytes) -> TerminalGuard | None:
         if sub == 0x85:
             return None
         return TerminalGuard(
-            "Опасный запрос: смена сессии (10)",
-            "Запрос меняет диагностическую сессию ЭБУ (10 …).\n"
+            tr("Опасный запрос: смена сессии (10)"),
+            tr("Запрос меняет диагностическую сессию ЭБУ (10 …).\n"
             "Сессия 10 85 используется штатной последовательностью unlock; другие сессии могут "
-            "изменить поведение ЭБУ. Продолжить отправку?",
+            "изменить поведение ЭБУ. Продолжить отправку?"),
         )
     if sid == 0x27:
         if sub == 0x02:
             return TerminalGuard(
-                "Опасный запрос: SecurityAccess 27 02",
-                "Вы отправляете ключ SecurityAccess (27 02) вручную.\n"
+                tr("Опасный запрос: SecurityAccess 27 02"),
+                tr("Вы отправляете ключ SecurityAccess (27 02) вручную.\n"
                 "Неверный ключ может увеличить счётчик неудачных попыток и включить блокировку "
-                "доступа. Ключ должен быть вычислен из seed алгоритмом 0x0C. Продолжить?",
+                "доступа. Ключ должен быть вычислен из seed алгоритмом 0x0C. Продолжить?"),
             )
         return TerminalGuard(
-            "Опасный запрос: SecurityAccess (27)",
-            "Запрос SecurityAccess (27 …). Не отправляйте случайные ключи 27 02: "
-            "неверный ключ может привести к блокировке доступа. Продолжить?",
+            tr("Опасный запрос: SecurityAccess (27)"),
+            tr("Запрос SecurityAccess (27 …). Не отправляйте случайные ключи 27 02: "
+            "неверный ключ может привести к блокировке доступа. Продолжить?"),
         )
     if sid == 0x31:
         return TerminalGuard(
-            "Опасный запрос: рутина 31",
-            "Вызов рутины 31 …: ID 01 — стирание FLASH, ID 02 — проверка контрольной суммы; "
-            "неизвестные рутины могут стереть или изменить память ЭБУ. Продолжить?",
+            tr("Опасный запрос: рутина 31"),
+            tr("Вызов рутины 31 …: ID 01 — стирание FLASH, ID 02 — проверка контрольной суммы; "
+            "неизвестные рутины могут стереть или изменить память ЭБУ. Продолжить?"),
         )
     if sid in (0x34, 0x36, 0x37):
         what = {0x34: "RequestDownload (34)", 0x36: "TransferData (36)", 0x37: "RequestTransferExit (37)"}[sid]
         return TerminalGuard(
-            f"Опасный запрос: {what}",
-            f"Сервис {what} используется для загрузки данных/прошивки. На реальном ЭБУ это может "
-            "изменить память. Продолжить?",
+            tr(f"Опасный запрос: {what}"),
+            tr(f"Сервис {what} используется для загрузки данных/прошивки. На реальном ЭБУ это может "
+            "изменить память. Продолжить?"),
         )
     if sid == 0x3B:
         return TerminalGuard(
-            "Опасный запрос: запись данных 3B",
-            "WriteDataByLocalIdentifier (3B …): может изменить VIN, код сервиса или дату "
-            "программирования в ЭБУ. Продолжить?",
+            tr("Опасный запрос: запись данных 3B"),
+            tr("WriteDataByLocalIdentifier (3B …): может изменить VIN, код сервиса или дату "
+            "программирования в ЭБУ. Продолжить?"),
         )
     if sid == 0x11:
         return TerminalGuard(
-            "Опасный запрос: сброс ЭБУ 11",
-            "ECUReset (11 …): ЭБУ сбросится и вернётся в default-сессию; незавершённая операция "
-            "будет прервана. Продолжить?",
+            tr("Опасный запрос: сброс ЭБУ 11"),
+            tr("ECUReset (11 …): ЭБУ сбросится и вернётся в default-сессию; незавершённая операция "
+            "будет прервана. Продолжить?"),
         )
     if sid == 0x82:
         return TerminalGuard(
-            "Опасный запрос: StopCommunication 82",
-            "StopCommunication (82) завершает K-line-связь с ЭБУ. Продолжить?",
+            tr("Опасный запрос: StopCommunication 82"),
+            tr("StopCommunication (82) завершает K-line-связь с ЭБУ. Продолжить?"),
         )
     if sid == 0x83:
         return TerminalGuard(
-            "Опасный запрос: AccessTimingParameter 83",
-            "AccessTimingParameter (83 …) изменяет тайминги K-line; неверные параметры могут "
-            "нарушить связь. Продолжить?",
+            tr("Опасный запрос: AccessTimingParameter 83"),
+            tr("AccessTimingParameter (83 …) изменяет тайминги K-line; неверные параметры могут "
+            "нарушить связь. Продолжить?"),
         )
     return None
 
@@ -457,34 +458,34 @@ def validate_program_fields(
     try:
         vin_b = vin_s.encode("ascii")
     except UnicodeEncodeError:
-        errors.append("VIN: допустимы только ASCII-символы")
+        errors.append(tr("VIN: допустимы только ASCII-символы"))
         vin_b = b""
     if len(vin_b) != 17:
-        errors.append(f"VIN: нужно 17 ASCII-символов (сейчас {len(vin_b)})")
+        errors.append(tr(f"VIN: нужно 17 ASCII-символов (сейчас {len(vin_b)})"))
 
     shop_s = shopcode.strip()
     try:
         shop_b = shop_s.encode("ascii")
     except UnicodeEncodeError:
-        errors.append("Shopcode: допустимы только ASCII-символы")
+        errors.append(tr("Shopcode: допустимы только ASCII-символы"))
         shop_b = b""
     if len(shop_b) != 10:
-        errors.append(f"Shopcode: нужно 10 ASCII-символов (сейчас {len(shop_b)})")
+        errors.append(tr(f"Shopcode: нужно 10 ASCII-символов (сейчас {len(shop_b)})"))
     if shop_s == MT35E_DEFAULT_SHOPCODE_TEXT:
         if real:
             errors.append(
-                "Shopcode: для реального ЭБУ укажите исходный код автомобиля "
-                f"(обезличенный {MT35E_DEFAULT_SHOPCODE_TEXT} не допускается)"
+                tr("Shopcode: для реального ЭБУ укажите исходный код автомобиля "
+                f"(обезличенный {MT35E_DEFAULT_SHOPCODE_TEXT} не допускается)")
             )
         else:
-            warnings.append(f"Shopcode обезличенный {MT35E_DEFAULT_SHOPCODE_TEXT} (в симуляторе допустимо)")
+            warnings.append(tr(f"Shopcode обезличенный {MT35E_DEFAULT_SHOPCODE_TEXT} (в симуляторе допустимо)"))
 
     date_s = prog_date.strip()
     if date_s:
         try:
             mt35e_bcd_date(date_s)
         except ValueError as exc:
-            errors.append(f"Дата программирования: {exc} (нужно YYYY-MM-DD, 2000–2099)")
+            errors.append(tr(f"Дата программирования: {exc} (нужно YYYY-MM-DD, 2000–2099)"))
     return errors, warnings
 
 
@@ -516,36 +517,36 @@ def evaluate_program_readiness(
     warnings: list[str] = []
 
     if not connected:
-        blockers.append("Шаг 0: подключитесь к адаптеру/ЭБУ")
+        blockers.append(tr("Шаг 0: подключитесь к адаптеру/ЭБУ"))
 
     path = image_path.strip()
     if image is None:
-        blockers.append("Шаг 1: проверьте образ — " + (image_error or "файл не выбран"))
+        blockers.append(tr("Шаг 1: проверьте образ — ") + (image_error or tr("файл не выбран")))
     else:
         if path and Path(image.path).expanduser().resolve(strict=False) != Path(path).expanduser().resolve(strict=False):
-            blockers.append("Шаг 1: образ изменён — нажмите «Проверить локально»")
+            blockers.append(tr("Шаг 1: образ изменён — нажмите «Проверить локально»"))
         if image.compressed:
-            blockers.append("Шаг 1: образ сжат gzip (.bin1) — для прошивки нужен распакованный .bin")
+            blockers.append(tr("Шаг 1: образ сжат gzip (.bin1) — для прошивки нужен распакованный .bin"))
         if not image.is_prog_size:
             blockers.append(
-                f"Шаг 1: размер образа {image.size} байт, нужен ровно {MT35E_PROG_SIZE} байт"
+                tr(f"Шаг 1: размер образа {image.size} байт, нужен ровно {MT35E_PROG_SIZE} байт")
             )
         elif image.internal_checksum_valid is False:
-            blockers.append("Шаг 1: внутренняя КС/маркер образа неверны — исправьте checksum --fix")
+            blockers.append(tr("Шаг 1: внутренняя КС/маркер образа неверны — исправьте checksum --fix"))
         elif image.internal_checksum_valid is None:
-            blockers.append("Шаг 1: внутренняя КС образа не проверена")
+            blockers.append(tr("Шаг 1: внутренняя КС образа не проверена"))
         if image.is_prog_size and image.internal_checksum_valid and not image.is_stock:
-            warnings.append("выбран модифицированный образ (отличается от стокового SPS)")
+            warnings.append(tr("выбран модифицированный образ (отличается от стокового SPS)"))
 
     if not preflight_ok:
-        blockers.append("Шаг 4: выполните «Проверить готовность» (только чтение)")
+        blockers.append(tr("Шаг 4: выполните «Проверить готовность» (только чтение)"))
     elif preflight_image_path != path:
-        blockers.append("Шаг 4: образ изменён после проверки — повторите «Проверить готовность»")
+        blockers.append(tr("Шаг 4: образ изменён после проверки — повторите «Проверить готовность»"))
 
     for key, label, required_in_sim in PROGRAM_CHECKLIST_ITEMS:
         if real or required_in_sim:
             if not flags.get(key, False):
-                blockers.append(f"Шаг 3: отметьте «{label}»")
+                blockers.append(tr(f"Шаг 3: отметьте «{tr(label)}»"))
 
     field_errors, field_warnings = validate_program_fields(vin, shopcode, prog_date, real=real)
     blockers.extend(field_errors)
@@ -563,11 +564,11 @@ def format_program_progress(done: int, total: int, elapsed_s: float) -> str:
     eta = (total - done) / speed if speed > 0 and done < total else 0.0
     eta_txt = f"{int(eta) // 60:02d}:{int(eta) % 60:02d}"
     elapsed_txt = f"{int(elapsed_s) // 60:02d}:{int(elapsed_s) % 60:02d}"
-    speed_txt = f"{speed / 1024:.1f} КиБ/с" if speed > 0 else "—"
-    size_txt = f"{done / 1024:.1f}/{total / 1024:.1f} КиБ" if total else "0/0 КиБ"
+    speed_txt = tr(f"{speed / 1024:.1f} КиБ/с") if speed > 0 else "—"
+    size_txt = tr(f"{done / 1024:.1f}/{total / 1024:.1f} КиБ") if total else tr("0/0 КиБ")
     return (
-        f"{pct:5.1f}% · блок {blocks_done}/{MT35E_PROG_BLOCKS} · "
-        f"{size_txt} · {speed_txt} · прошло {elapsed_txt} · ETA {eta_txt}"
+        tr(f"{pct:5.1f}% · блок {blocks_done}/{MT35E_PROG_BLOCKS} · "
+        f"{size_txt} · {speed_txt} · прошло {elapsed_txt} · ETA {eta_txt}")
     )
 
 # ---------------------------------------------------------------------------
@@ -600,25 +601,25 @@ def fix_image_checksum_file(
     """
     p = Path(path).expanduser()
     if not p.exists():
-        raise FirmwareError(f"файл не найден: {p}")
+        raise FirmwareError(tr(f"файл не найден: {p}"))
     raw = p.read_bytes()
     if raw[:2] == b"\x1f\x8b":
         try:
             data = gzip.decompress(raw)
         except OSError as exc:
-            raise FirmwareError(f"{p}: не удалось распаковать gzip: {exc}") from exc
+            raise FirmwareError(tr(f"{p}: не удалось распаковать gzip: {exc}")) from exc
     else:
         data = load_firmware(p).data
     if len(data) != MT35E_PROG_SIZE:
         raise FirmwareError(
-            f"размер образа {len(data)} байт не равен {MT35E_PROG_SIZE} (0x78000) — "
-            "внутреннюю КС пересчитывать нельзя"
+            tr(f"размер образа {len(data)} байт не равен {MT35E_PROG_SIZE} (0x78000) — "
+            "внутреннюю КС пересчитывать нельзя")
         )
     marker = mt35e_calibration_marker(data)
     if marker != MT35E_CAL_CHECKSUM_MARKER:
         raise FirmwareError(
-            f"маркер 0x{marker:02X} по смещению 0x70002 не равен 0x{MT35E_CAL_CHECKSUM_MARKER:02X} — "
-            "это не формат MT35E 2.1, внутреннюю КС не пересчитать"
+            tr(f"маркер 0x{marker:02X} по смещению 0x70002 не равен 0x{MT35E_CAL_CHECKSUM_MARKER:02X} — "
+            "это не формат MT35E 2.1, внутреннюю КС не пересчитать")
         )
     fixed = mt35e_fix_calibration_checksum(data)
     target = Path(out_path).expanduser() if out_path is not None else default_fixed_path(p)
@@ -708,7 +709,7 @@ def detect_local_shopcode(
 
     code = _valid_local_shopcode(env_map.get("MT35E_SHOPCODE"))
     if code:
-        return code, "переменная окружения MT35E_SHOPCODE"
+        return code, tr("переменная окружения MT35E_SHOPCODE")
 
     base_dirs: list[Path] = [Path(cwd).expanduser() if cwd is not None else Path.cwd()]
     base_dirs.extend(Path(d).expanduser() for d in (extra_dirs or []))
@@ -727,7 +728,7 @@ def detect_local_shopcode(
                     continue
                 code = parse_shopcode_file(text)
                 if code:
-                    return code, f"файл {p}"
+                    return code, tr(f"файл {p}")
 
     if sps_debug_dirs is None:
         sps_dirs: list[Path] = [home_p / "sps" / "spsDebug"]
@@ -776,6 +777,6 @@ def detect_local_shopcode(
                     continue
                 code = parse_flash_plan_shopcode(text)
                 if code:
-                    return code, f"файл {p.name}"
+                    return code, tr(f"файл {p.name}")
 
     return None, None

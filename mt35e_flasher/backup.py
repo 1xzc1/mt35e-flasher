@@ -1,6 +1,7 @@
 """Live ECU backup and identifier dump before programming (P0 safety)."""
 
 from __future__ import annotations
+from .i18n import tr
 
 import hashlib
 import json
@@ -55,8 +56,8 @@ class BackupTargetCheck:
 
     def line(self) -> str:
         return (
-            f"папка бэкапа {self.path}: запись доступна, свободно "
-            f"{self.free_mb:.1f} МБ (нужно ≥ {self.min_free_mb:.0f} МБ)"
+            tr(f"папка бэкапа {self.path}: запись доступна, свободно "
+            f"{self.free_mb:.1f} МБ (нужно ≥ {self.min_free_mb:.0f} МБ)")
         )
 
 
@@ -75,16 +76,16 @@ def check_backup_target(
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise FlashError(f"папка для живого бэкапа {path} недоступна: {exc}") from exc
+        raise FlashError(tr(f"папка для живого бэкапа {path} недоступна: {exc}")) from exc
     if not path.is_dir():
-        raise FlashError(f"путь для живого бэкапа {path} не является папкой")
+        raise FlashError(tr(f"путь для живого бэкапа {path} не является папкой"))
     probe = path / f".mt35e_write_test_{os.getpid()}_{time.time_ns()}.tmp"
     try:
         probe.write_bytes(b"probe")
     except OSError as exc:
         raise FlashError(
-            f"нет прав на запись в папку живого бэкапа {path}: {exc} "
-            "(запустите из папки с правами записи, например не из Program Files)"
+            tr(f"нет прав на запись в папку живого бэкапа {path}: {exc} "
+            "(запустите из папки с правами записи, например не из Program Files)")
         ) from exc
     finally:
         try:
@@ -94,13 +95,13 @@ def check_backup_target(
     try:
         free = shutil.disk_usage(path).free
     except OSError as exc:
-        raise FlashError(f"не удалось проверить свободное место в {path}: {exc}") from exc
+        raise FlashError(tr(f"не удалось проверить свободное место в {path}: {exc}")) from exc
     if free < min_free_bytes:
         raise FlashError(
-            f"недостаточно свободного места для живого бэкапа в {path}: "
+            tr(f"недостаточно свободного места для живого бэкапа в {path}: "
             f"свободно {free / (1024 * 1024):.1f} МБ, нужно не менее "
             f"{min_free_bytes / (1024 * 1024):.0f} МБ — освободите диск или укажите "
-            "другую папку (--live-backup-dir / backups)"
+            "другую папку (--live-backup-dir / backups)")
         )
     return BackupTargetCheck(path=path, free_bytes=free, min_free_bytes=min_free_bytes)
 
@@ -116,10 +117,10 @@ class ExistingBackupCheck:
     is_stock: bool
 
     def line(self) -> str:
-        kind = "стоковый SPS" if self.is_stock else "модифицированный"
+        kind = tr("стоковый SPS") if self.is_stock else tr("модифицированный")
         return (
-            f"{self.path.name}: {self.size} байт, SHA-256 {self.sha256[:16]}…, "
-            f"sum16 {self.sum16:04X}, КС OK, {kind}"
+            tr(f"{self.path.name}: {self.size} байт, SHA-256 {self.sha256[:16]}…, "
+            f"sum16 {self.sum16:04X}, КС OK, {kind}")
         )
 
 
@@ -127,17 +128,17 @@ def validate_existing_backup(path: str | Path) -> ExistingBackupCheck:
     """Validate a user-selected existing backup before skipping the live read."""
     p = Path(path).expanduser()
     if not p.is_file():
-        raise FlashError(f"файл существующего бэкапа не найден: {p}")
+        raise FlashError(tr(f"файл существующего бэкапа не найден: {p}"))
     data = p.read_bytes()
     if len(data) != MT35E_PROG_SIZE:
         raise FlashError(
-            f"существующий бэкап {p}: размер {len(data)} байт, нужен ровно "
-            f"{MT35E_PROG_SIZE} (480 КиБ)"
+            tr(f"существующий бэкап {p}: размер {len(data)} байт, нужен ровно "
+            f"{MT35E_PROG_SIZE} (480 КиБ)")
         )
     if not mt35e_verify_calibration_checksum(data):
         raise FlashError(
-            f"существующий бэкап {p}: внутренняя КС/маркер (0xDC) неверны — "
-            "это не валидный образ MT35E 2.1"
+            tr(f"существующий бэкап {p}: внутренняя КС/маркер (0xDC) неверны — "
+            "это не валидный образ MT35E 2.1")
         )
     sha = hashlib.sha256(data).hexdigest()
     return ExistingBackupCheck(
@@ -298,7 +299,7 @@ def make_live_backup(
         img = FirmwareImage(data=data)
         saved = img.write_atomic(backup_path)
         if saved.read_bytes() != data:
-            raise FlashError(f"записанный живой бэкап {saved} не совпадает с прочитанными данными")
+            raise FlashError(tr(f"записанный живой бэкап {saved} не совпадает с прочитанными данными"))
         sha256 = img.sha256
         sum16 = mt35e_image_checksum(data)
         is_stock = sha256 == MT35E_STOCK_SHA256
@@ -335,7 +336,7 @@ def make_live_backup(
             try:
                 resp = client.request(b"\x11\x01", timeout_ms=5000)
                 if not resp or resp[0] != 0x51:
-                    raise FlashError(f"11 01: неожиданный ответ {format_hex(resp)}")
+                    raise FlashError(tr(f"11 01: неожиданный ответ {format_hex(resp)}"))
                 if reset_delay_s > 0:
                     time.sleep(reset_delay_s)
                 client.clear_buffers()
@@ -345,14 +346,14 @@ def make_live_backup(
                 client.clear_buffers()
             except Exception as exc:  # noqa: BLE001
                 raise FlashError(
-                    f"живой бэкап сохранён ({saved}), но не удалось перезапустить сессию ЭБУ: {exc}"
+                    tr(f"живой бэкап сохранён ({saved}), но не удалось перезапустить сессию ЭБУ: {exc}")
                 ) from exc
         finally:
             client.long_format = old_long
         if step is not None:
             step(
-                f"Переинициализация после бэкапа (11 01 → fast init → пауза "
-                f"{settle_delay_s:.1f} с) — выполнено"
+                tr(f"Переинициализация после бэкапа (11 01 → fast init → пауза "
+                f"{settle_delay_s:.1f} с) — выполнено")
             )
 
         return LiveBackupResult(

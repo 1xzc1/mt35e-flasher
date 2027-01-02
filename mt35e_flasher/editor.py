@@ -10,6 +10,7 @@ over it; all other bytes are preserved as-is.
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import base64
 import gzip
@@ -88,10 +89,10 @@ def ect_from_raw(raw: int) -> int:
 def raw_for_ect(temp_c: int) -> int:
     """Find the table-H byte whose ECT display best matches ``temp_c``."""
     if isinstance(temp_c, bool) or not isinstance(temp_c, int):
-        raise ValueError("температура должна быть целым числом °C")
+        raise ValueError(tr("температура должна быть целым числом °C"))
     if not (FAN_MIN_TEMP_C <= temp_c <= FAN_MAX_TEMP_C):
         raise ValueError(
-            f"температура {temp_c} °C вне диапазона {FAN_MIN_TEMP_C}..{FAN_MAX_TEMP_C} °C"
+            tr(f"температура {temp_c} °C вне диапазона {FAN_MIN_TEMP_C}..{FAN_MAX_TEMP_C} °C")
         )
     best_raw = 0
     best_diff = 10**9
@@ -103,7 +104,7 @@ def raw_for_ect(temp_c: int) -> int:
             if diff == 0:
                 break
     if best_diff != 0:
-        raise ValueError(f"невозможно представить {temp_c} °C порогом таблицы H")
+        raise ValueError(tr(f"невозможно представить {temp_c} °C порогом таблицы H"))
     return best_raw
 
 
@@ -136,22 +137,22 @@ class FanProfile:
 def validate_fan_stages(stages: Sequence[Sequence[int]]) -> tuple[tuple[int, int], ...]:
     """Validate four (on, off) temperature pairs; return normalized tuples."""
     if len(stages) != FAN_STAGES:
-        raise ValueError(f"нужно {FAN_STAGES} ступени вентилятора")
+        raise ValueError(tr(f"нужно {FAN_STAGES} ступени вентилятора"))
     out: list[tuple[int, int]] = []
     for i, pair in enumerate(stages):
         try:
             on_c, off_c = int(pair[0]), int(pair[1])
         except Exception as exc:  # noqa: BLE001
-            raise ValueError(f"ступень {i + 1}: нужны два целых значения °C") from exc
+            raise ValueError(tr(f"ступень {i + 1}: нужны два целых значения °C")) from exc
         if on_c <= off_c:
             raise ValueError(
-                f"ступень {i + 1}: температура включения ({on_c}) должна быть выше выключения ({off_c})"
+                tr(f"ступень {i + 1}: температура включения ({on_c}) должна быть выше выключения ({off_c})")
             )
         try:
             raw_for_ect(on_c)
             raw_for_ect(off_c)
         except ValueError as exc:
-            raise ValueError(f"ступень {i + 1}: {exc}") from exc
+            raise ValueError(tr(f"ступень {i + 1}: {exc}")) from exc
         out.append((on_c, off_c))
     return tuple(out)
 
@@ -190,29 +191,29 @@ def load_fan_profiles(path: str | Path | None = None) -> list[FanProfile]:
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ValueError(f"не удалось прочитать профили {p}: {exc}") from exc
+        raise ValueError(tr(f"не удалось прочитать профили {p}: {exc}")) from exc
     if isinstance(raw, dict):
         items = raw.get("profiles", [])
     elif isinstance(raw, list):
         items = raw
     else:
-        raise ValueError(f"{p}: ожидается JSON-объект с полем profiles")
+        raise ValueError(tr(f"{p}: ожидается JSON-объект с полем profiles"))
     if not isinstance(items, list):
-        raise ValueError(f"{p}: поле profiles должно быть списком")
+        raise ValueError(tr(f"{p}: поле profiles должно быть списком"))
     by_name: dict[str, FanProfile] = {}
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
-            raise ValueError(f"{p}: профиль #{idx + 1} должен быть объектом")
+            raise ValueError(tr(f"{p}: профиль #{idx + 1} должен быть объектом"))
         name = str(item.get("name", "")).strip()
         if not name:
-            raise ValueError(f"{p}: профиль #{idx + 1} без названия")
+            raise ValueError(tr(f"{p}: профиль #{idx + 1} без названия"))
         stages_raw = item.get("stages")
         if not isinstance(stages_raw, (list, tuple)):
-            raise ValueError(f"{p}: профиль «{name}» без поля stages")
+            raise ValueError(tr(f"{p}: профиль «{name}» без поля stages"))
         try:
             stages = validate_fan_stages(stages_raw)
         except ValueError as exc:
-            raise ValueError(f"{p}: профиль «{name}»: {exc}") from exc
+            raise ValueError(tr(f"{p}: профиль «{name}»: {exc}")) from exc
         by_name[name.casefold()] = FanProfile(name=name, stages=stages)
     return list(by_name.values())
 
@@ -225,9 +226,9 @@ def save_fan_profile(
     """Save/replace a named fan preset in the local JSON file."""
     clean = str(name).strip()
     if not clean:
-        raise ValueError("название профиля не задано")
+        raise ValueError(tr("название профиля не задано"))
     if len(clean) > 80:
-        raise ValueError("название профиля слишком длинное (максимум 80 символов)")
+        raise ValueError(tr("название профиля слишком длинное (максимум 80 символов)"))
     profile = FanProfile(name=clean, stages=validate_fan_stages(stages))
     p = Path(path).expanduser() if path is not None else default_fan_profiles_path()
     profiles = load_fan_profiles(p)
@@ -264,12 +265,12 @@ class FirmwareEditor:
         loaded = bytes(data)
         if len(loaded) != MT35E_PROG_SIZE:
             raise FirmwareError(
-                f"размер образа {len(loaded)} байт не равен {MT35E_PROG_SIZE} (480 КиБ)"
+                tr(f"размер образа {len(loaded)} байт не равен {MT35E_PROG_SIZE} (480 КиБ)")
             )
         if mt35e_calibration_marker(loaded) != MT35E_CAL_CHECKSUM_MARKER:
             raise FirmwareError(
-                f"маркер 0x{mt35e_calibration_marker(loaded):02X} не равен 0xDC — "
-                "это не образ MT35E 2.1"
+                tr(f"маркер 0x{mt35e_calibration_marker(loaded):02X} не равен 0xDC — "
+                "это не образ MT35E 2.1")
             )
         self.loaded_bytes = loaded
         self.path: str | None = str(path) if path is not None else None
@@ -334,13 +335,13 @@ class FirmwareEditor:
         maps_zero = self._egr_maps_zero()
         masks_zero = self._egr_masks_zero()
         if maps_zero and masks_zero:
-            return ToggleState(False, "EGR отключён: карты и маски P0400/P1405 обнулены")
+            return ToggleState(False, tr("EGR отключён: карты и маски P0400/P1405 обнулены"))
         if not maps_zero and not masks_zero:
-            return ToggleState(True, "EGR активен: карты и маски P0400/P1405 на месте")
+            return ToggleState(True, tr("EGR активен: карты и маски P0400/P1405 на месте"))
         parts = []
-        parts.append("карты открытия обнулены" if maps_zero else "карты открытия не нулевые")
-        parts.append("маски DTC обнулены" if masks_zero else "маски DTC не нулевые")
-        return ToggleState(None, "EGR: смешанное состояние (" + ", ".join(parts) + ")")
+        parts.append(tr("карты открытия обнулены") if maps_zero else tr("карты открытия не нулевые"))
+        parts.append(tr("маски DTC обнулены") if masks_zero else tr("маски DTC не нулевые"))
+        return ToggleState(None, tr("EGR: смешанное состояние (") + ", ".join(parts) + ")")
 
     def set_egr(self, enabled: bool) -> None:
         if enabled:
@@ -364,11 +365,11 @@ class FirmwareEditor:
             1 for off in E2_MASK_WORDS if bytes(self.data[off : off + 2]) == b"\x00\x00"
         )
         if zero_count == len(E2_MASK_WORDS):
-            return ToggleState(True, "E2 включён: маски P0136/P0141/P0420 обнулены")
+            return ToggleState(True, tr("E2 включён: маски P0136/P0141/P0420 обнулены"))
         if zero_count == 0:
-            return ToggleState(False, "E2 выключен: маски P0136/P0141/P0420 активны")
+            return ToggleState(False, tr("E2 выключен: маски P0136/P0141/P0420 активны"))
         return ToggleState(
-            None, f"E2: смешанное состояние ({zero_count} из {len(E2_MASK_WORDS)} масок обнулено)"
+            None, tr(f"E2: смешанное состояние ({zero_count} из {len(E2_MASK_WORDS)} масок обнулено)")
         )
 
     def set_e2(self, enabled: bool) -> None:
@@ -394,10 +395,10 @@ class FirmwareEditor:
     def fan_profile(self) -> str:
         raw = self.fan_raw()
         if raw == FAN_PRESET_RAW:
-            return f"Наш профиль {FAN_PRESET_NAME}"
+            return tr(f"Наш профиль {FAN_PRESET_NAME}")
         if raw == FAN_STOCK_RAW:
-            return "Стоковый профиль"
-        return "Пользовательский профиль"
+            return tr("Стоковый профиль")
+        return tr("Пользовательский профиль")
 
     def fan_is_preset(self) -> bool:
         return self.fan_raw() == FAN_PRESET_RAW
@@ -407,16 +408,16 @@ class FirmwareEditor:
 
     def _set_fan_raw(self, values: Sequence[int]) -> None:
         if len(values) != 2 * FAN_STAGES:
-            raise ValueError(f"нужно {2 * FAN_STAGES} байт таблицы H")
+            raise ValueError(tr(f"нужно {2 * FAN_STAGES} байт таблицы H"))
         raw = []
         for value in values:
             if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 255):
-                raise ValueError(f"некорректный raw-порог {value!r}")
+                raise ValueError(tr(f"некорректный raw-порог {value!r}"))
             raw.append(value)
         for i in range(FAN_STAGES):
             off_raw, on_raw = raw[2 * i], raw[2 * i + 1]
             if on_raw <= off_raw:
-                raise ValueError(f"ступень {i + 1}: порог включения должен быть выше выключения")
+                raise ValueError(tr(f"ступень {i + 1}: порог включения должен быть выше выключения"))
         self.data[FAN_H_OFF : FAN_H_OFF + 2 * FAN_STAGES] = bytes(raw)
         self._recalc_checksum()
 
@@ -429,16 +430,16 @@ class FirmwareEditor:
     def set_fan_custom(self, stages: Sequence[tuple[int, int]]) -> None:
         """Set stages as (on °C, off °C) pairs; validates hysteresis and range."""
         if len(stages) != FAN_STAGES:
-            raise ValueError(f"нужно {FAN_STAGES} ступени")
+            raise ValueError(tr(f"нужно {FAN_STAGES} ступени"))
         raw: list[int] = []
         for i, pair in enumerate(stages):
             try:
                 on_c, off_c = int(pair[0]), int(pair[1])
             except Exception as exc:  # noqa: BLE001
-                raise ValueError(f"ступень {i + 1}: нужны два целых значения °C") from exc
+                raise ValueError(tr(f"ступень {i + 1}: нужны два целых значения °C")) from exc
             if on_c <= off_c:
                 raise ValueError(
-                    f"ступень {i + 1}: температура включения ({on_c}) должна быть выше выключения ({off_c})"
+                    tr(f"ступень {i + 1}: температура включения ({on_c}) должна быть выше выключения ({off_c})")
                 )
             raw.append(raw_for_ect(off_c))
             raw.append(raw_for_ect(on_c))
@@ -450,10 +451,10 @@ class FirmwareEditor:
         maps_zero = all(b == 0 for start, end in EGR_MAP_RANGES for b in data[start:end])
         masks_zero = all(bytes(data[off : off + 2]) == b"\x00\x00" for off in EGR_MASK_WORDS)
         if maps_zero and masks_zero:
-            return ToggleState(False, "EGR отключён: карты и маски P0400/P1405 обнулены")
+            return ToggleState(False, tr("EGR отключён: карты и маски P0400/P1405 обнулены"))
         if not maps_zero and not masks_zero:
-            return ToggleState(True, "EGR активен: карты и маски P0400/P1405 на месте")
-        return ToggleState(None, "EGR: смешанное состояние")
+            return ToggleState(True, tr("EGR активен: карты и маски P0400/P1405 на месте"))
+        return ToggleState(None, tr("EGR: смешанное состояние"))
 
     @staticmethod
     def _e2_state_of(data: bytes) -> ToggleState:
@@ -461,19 +462,19 @@ class FirmwareEditor:
             1 for off in E2_MASK_WORDS if bytes(data[off : off + 2]) == b"\x00\x00"
         )
         if zero_count == len(E2_MASK_WORDS):
-            return ToggleState(True, "E2 включён: маски P0136/P0141/P0420 обнулены")
+            return ToggleState(True, tr("E2 включён: маски P0136/P0141/P0420 обнулены"))
         if zero_count == 0:
-            return ToggleState(False, "E2 выключен: маски P0136/P0141/P0420 активны")
-        return ToggleState(None, f"E2: смешанное состояние ({zero_count} из {len(E2_MASK_WORDS)})")
+            return ToggleState(False, tr("E2 выключен: маски P0136/P0141/P0420 активны"))
+        return ToggleState(None, tr(f"E2: смешанное состояние ({zero_count} из {len(E2_MASK_WORDS)})"))
 
     @staticmethod
     def _fan_profile_of_raw(raw: Sequence[int]) -> str:
         tup = tuple(raw)
         if tup == FAN_PRESET_RAW:
-            return f"Наш профиль {FAN_PRESET_NAME}"
+            return tr(f"Наш профиль {FAN_PRESET_NAME}")
         if tup == FAN_STOCK_RAW:
-            return "Стоковый профиль"
-        return "Пользовательский профиль"
+            return tr("Стоковый профиль")
+        return tr("Пользовательский профиль")
 
     @staticmethod
     def _fan_stages_of_raw(raw: Sequence[int]) -> list[FanStageC]:
@@ -494,13 +495,13 @@ class FirmwareEditor:
             Path(self.path) if self.path else None
         )
         lines: list[str] = [
-            "Отчёт об изменениях MT35E Flasher",
-            f"Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-            f"Исходный файл: {self.path or '(не указан)'}",
-            f"Сохранённый файл: {saved or '(не указан)'}",
-            f"Размер: {len(after)} байт",
+            tr("Отчёт об изменениях MT35E Flasher"),
+            tr(f"Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}"),
+            tr(f"Исходный файл: {self.path or tr('(не указан)')}"),
+            tr(f"Сохранённый файл: {saved or tr('(не указан)')}"),
+            tr(f"Размер: {len(after)} байт"),
             "",
-            "Изменения относительно исходного образа:",
+            tr("Изменения относительно исходного образа:"),
         ]
 
         # EGR
@@ -509,16 +510,16 @@ class FirmwareEditor:
         b_txt = _state_label(egr_before.enabled)
         a_txt = _state_label(egr_after.enabled)
         if egr_before.enabled == egr_after.enabled:
-            lines.append(f"  EGR: без изменений ({a_txt})")
+            lines.append(tr(f"  EGR: без изменений ({a_txt})"))
         else:
             lines.append(f"  EGR: {b_txt} -> {a_txt}")
             if egr_after.enabled is False:
                 lines.append(
-                    "    обнулены карты открытия 0x724D0..0x726CD (2×255 байт) и маски "
-                    "P0400/P1405 (0x72CA6/8/A, 0x72CFC/FE)"
+                    tr("    обнулены карты открытия 0x724D0..0x726CD (2×255 байт) и маски "
+                    "P0400/P1405 (0x72CA6/8/A, 0x72CFC/FE)")
                 )
             elif egr_after.enabled is True:
-                lines.append("    восстановлены карты открытия EGR и маски P0400/P1405")
+                lines.append(tr("    восстановлены карты открытия EGR и маски P0400/P1405"))
 
         # E2
         e2_before = self._e2_state_of(before)
@@ -526,16 +527,16 @@ class FirmwareEditor:
         b_txt = _state_label(e2_before.enabled)
         a_txt = _state_label(e2_after.enabled)
         if e2_before.enabled == e2_after.enabled:
-            lines.append(f"  E2: без изменений ({a_txt})")
+            lines.append(tr(f"  E2: без изменений ({a_txt})"))
         else:
             lines.append(f"  E2: {b_txt} -> {a_txt}")
             if e2_after.enabled is True:
                 lines.append(
-                    "    обнулены маски P0136 (×3), P0141, P0420 "
-                    "(0x72C6A/6C/6E/70/AC)"
+                    tr("    обнулены маски P0136 (×3), P0141, P0420 "
+                    "(0x72C6A/6C/6E/70/AC)")
                 )
             elif e2_after.enabled is False:
-                lines.append("    восстановлены маски P0136 (×3), P0141, P0420")
+                lines.append(tr("    восстановлены маски P0136 (×3), P0141, P0420"))
 
         # Fan
         raw_before = tuple(before[FAN_H_OFF : FAN_H_OFF + 2 * FAN_STAGES])
@@ -544,22 +545,22 @@ class FirmwareEditor:
         fan_after = self._fan_profile_of_raw(raw_after)
         if raw_before == raw_after:
             stages_txt = ", ".join(
-                f"С{s.stage} {s.on_c}/{s.off_c}"
+                tr(f"С{s.stage} {s.on_c}/{s.off_c}")
                 for s in self._fan_stages_of_raw(raw_after)
             )
-            lines.append(f"  Вентилятор: без изменений ({fan_after}; {stages_txt} °C)")
+            lines.append(tr(f"  Вентилятор: без изменений ({fan_after}; {stages_txt} °C)"))
         else:
-            lines.append(f"  Вентилятор: {fan_before} -> {fan_after}")
+            lines.append(tr(f"  Вентилятор: {fan_before} -> {fan_after}"))
             before_stages = self._fan_stages_of_raw(raw_before)
             after_stages = self._fan_stages_of_raw(raw_after)
             for sb, sa in zip(before_stages, after_stages):
                 if (sb.on_c, sb.off_c) != (sa.on_c, sa.off_c):
                     lines.append(
-                        f"    Ступень {sa.stage}: {sb.on_c}/{sb.off_c} -> "
-                        f"{sa.on_c}/{sa.off_c} °C (вкл/выкл)"
+                        tr(f"    Ступень {sa.stage}: {sb.on_c}/{sb.off_c} -> "
+                        f"{sa.on_c}/{sa.off_c} °C (вкл/выкл)")
                     )
             lines.append(
-                "    таблица H 0x73398..0x7339F: "
+                tr("    таблица H 0x73398..0x7339F: ")
                 + " ".join(f"{b:02X}" for b in raw_before)
                 + " -> "
                 + " ".join(f"{b:02X}" for b in raw_after)
@@ -571,14 +572,14 @@ class FirmwareEditor:
         sum_before = mt35e_image_checksum(before)
         sum_after = mt35e_image_checksum(after)
         lines.append(
-            f"  Внутренняя КС: {stored_before:04X} -> {stored_after:04X} (маркер "
-            f"0x{after[0x70002]:02X}); 31 02 (sum16): {sum_before:04X} -> {sum_after:04X}"
+            tr(f"  Внутренняя КС: {stored_before:04X} -> {stored_after:04X} (маркер "
+            f"0x{after[0x70002]:02X}); 31 02 (sum16): {sum_before:04X} -> {sum_after:04X}")
         )
         if self.checksum_fixed_on_load:
             orig_stored = int.from_bytes(self.loaded_bytes[0x70000:0x70002], "little")
             lines.append(
-                f"    примечание: при открытии внутренняя КС в файле была {orig_stored:04X} "
-                f"и исправлена в памяти на {stored_before:04X}"
+                tr(f"    примечание: при открытии внутренняя КС в файле была {orig_stored:04X} "
+                f"и исправлена в памяти на {stored_before:04X}")
             )
 
         # Byte diff ranges
@@ -595,15 +596,15 @@ class FirmwareEditor:
             ranges.append((start, i))
         total = sum(e - s for s, e in ranges)
         if not ranges:
-            lines.append("  Изменения байт: нет")
+            lines.append(tr("  Изменения байт: нет"))
         else:
             lines.append(
-                f"  Изменено байт: {total} в {len(ranges)} диапазон(ах):"
+                tr(f"  Изменено байт: {total} в {len(ranges)} диапазон(ах):")
             )
             for start, end in ranges:
-                lines.append(f"    0x{start:05X}..0x{end - 1:05X} — {end - start} байт")
+                lines.append(tr(f"    0x{start:05X}..0x{end - 1:05X} — {end - start} байт"))
         lines.append("")
-        lines.append("Отчёт сформирован автоматически MT35E Flasher.")
+        lines.append(tr("Отчёт сформирован автоматически MT35E Flasher."))
         return "\n".join(lines) + "\n"
 
     # -- saving ------------------------------------------------------------
@@ -629,10 +630,10 @@ class FirmwareEditor:
 
 def _state_label(enabled: bool | None) -> str:
     if enabled is True:
-        return "ВКЛ"
+        return tr("ВКЛ")
     if enabled is False:
-        return "ВЫКЛ"
-    return "СМЕШАННО"
+        return tr("ВЫКЛ")
+    return tr("СМЕШАННО")
 
 
 def changes_report_path_for(path: str | Path) -> Path:
@@ -657,11 +658,11 @@ def load_image_bytes(path: str | Path) -> bytes:
     """Load .bin/.hex or a gzip-compressed SPS .bin1 cache file as raw bytes."""
     p = Path(path).expanduser()
     if not p.exists():
-        raise FirmwareError(f"файл не найден: {p}")
+        raise FirmwareError(tr(f"файл не найден: {p}"))
     raw = p.read_bytes()
     if raw[:2] == b"\x1f\x8b":
         try:
             return gzip.decompress(raw)
         except OSError as exc:
-            raise FirmwareError(f"{p}: не удалось распаковать gzip: {exc}") from exc
+            raise FirmwareError(tr(f"{p}: не удалось распаковать gzip: {exc}")) from exc
     return load_firmware(p).data

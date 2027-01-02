@@ -1,6 +1,7 @@
 """Transport basics: errors, message container, byte ports and discovery."""
 
 from __future__ import annotations
+from .i18n import tr
 
 import logging
 import os
@@ -82,8 +83,8 @@ class SerialBytePort:
             import serial  # type: ignore
         except ImportError as exc:  # pragma: no cover - depends on environment
             raise TransportError(
-                "Для работы с реальным адаптером нужен пакет pyserial.\n"
-                "Установите его командой:  python -m pip install pyserial"
+                tr("Для работы с реальным адаптером нужен пакет pyserial.\n"
+                "Установите его командой:  python -m pip install pyserial")
             ) from exc
 
         self.port_name = port
@@ -119,9 +120,9 @@ class SerialBytePort:
             except Exception:
                 pass
             raise TransportError(
-                f"Не удалось открыть порт {port}: {exc}\n"
+                tr(f"Не удалось открыть порт {port}: {exc}\n"
                 "Проверьте, что порт не занят другой программой (ChipLoader, CombiLoader, сканер) "
-                "и что адаптер подключён."
+                "и что адаптер подключён.")
             ) from exc
 
     def write(self, data: bytes) -> int:
@@ -130,14 +131,14 @@ class SerialBytePort:
             self._ser.flush()
             return int(written or 0)
         except Exception as exc:
-            raise TransportError(f"Ошибка записи в {self.port_name}: {exc}") from exc
+            raise TransportError(tr(f"Ошибка записи в {self.port_name}: {exc}")) from exc
 
     def read(self, size: int) -> bytes:
         try:
             chunk = self._ser.read(size)
             return bytes(chunk)
         except Exception as exc:
-            raise TransportError(f"Ошибка чтения из {self.port_name}: {exc}") from exc
+            raise TransportError(tr(f"Ошибка чтения из {self.port_name}: {exc}")) from exc
 
     def discard_input(self) -> None:
         try:
@@ -235,11 +236,11 @@ def pick_port(port: str | None = None) -> str:
         return candidates[0].device
     if not candidates:
         raise TransportError(
-            "Адаптер CHIPSOFT J2534 не найден. Подключите его по USB, проверьте, что он "
-            "в режиме J2534 (не K-Line/CANHacker прошивка), и укажите порт вручную (--port)."
+            tr("Адаптер CHIPSOFT J2534 не найден. Подключите его по USB, проверьте, что он "
+            "в режиме J2534 (не K-Line/CANHacker прошивка), и укажите порт вручную (--port).")
         )
     listing = "\n".join("  " + p.label() for p in candidates)
-    raise TransportError("Найдено несколько CHIPSOFT-совместимых портов, укажите нужный через --port:\n" + listing)
+    raise TransportError(tr("Найдено несколько CHIPSOFT-совместимых портов, укажите нужный через --port:\n") + listing)
 
 
 # ---------------------------------------------------------------------------

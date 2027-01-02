@@ -10,6 +10,7 @@ starting a clean 10 85 -> ... -> 31 01 sequence.  It is never a silent bypass.
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import hashlib
 import json
@@ -52,13 +53,13 @@ class RecoveryBackup:
 
     def lines(self) -> list[str]:
         out = [
-            f"Бэкап для восстановления: {self.backup_path}",
-            f"  идентификаторы: {self.ident_json_path.name}",
-            f"  размер: {self.size} байт; SHA-256: {self.sha256}",
-            f"  sum16 (31 02): {self.sum16:04X}; возраст: {self.age_seconds / 60:.1f} мин",
-            f"  VIN: {self.vin or '—'}; Shopcode: {self.shopcode or '—'}; "
-            f"дата программирования: {self.programming_date or '—'}",
-            f"  токены 1A 80 совпадают с образом: {', '.join(t.value for t in self.compat.tokens)}",
+            tr(f"Бэкап для восстановления: {self.backup_path}"),
+            tr(f"  идентификаторы: {self.ident_json_path.name}"),
+            tr(f"  размер: {self.size} байт; SHA-256: {self.sha256}"),
+            tr(f"  sum16 (31 02): {self.sum16:04X}; возраст: {self.age_seconds / 60:.1f} мин"),
+            tr(f"  VIN: {self.vin or '—'}; Shopcode: {self.shopcode or '—'}; "
+            f"дата программирования: {self.programming_date or '—'}"),
+            tr(f"  токены 1A 80 совпадают с образом: {', '.join(t.value for t in self.compat.tokens)}"),
         ]
         return out
 
@@ -66,16 +67,16 @@ class RecoveryBackup:
 def _extract_raw80(payload: dict) -> bytes:
     ids = payload.get("identifiers")
     if not isinstance(ids, dict):
-        raise ValueError("в JSON нет объекта identifiers")
+        raise ValueError(tr("в JSON нет объекта identifiers"))
     entry = ids.get("0x80")
     if not isinstance(entry, dict) or not isinstance(entry.get("raw_hex"), str):
-        raise ValueError("в JSON нет сырого ответа 1A 80 (identifiers['0x80']['raw_hex'])")
+        raise ValueError(tr("в JSON нет сырого ответа 1A 80 (identifiers['0x80']['raw_hex'])"))
     try:
         raw = bytes.fromhex(entry["raw_hex"])
     except ValueError as exc:
-        raise ValueError(f"некорректный raw_hex 1A 80: {exc}") from exc
+        raise ValueError(tr(f"некорректный raw_hex 1A 80: {exc}")) from exc
     if len(raw) < 31:
-        raise ValueError("ответ 1A 80 слишком короткий")
+        raise ValueError(tr("ответ 1A 80 слишком короткий"))
     return raw
 
 
@@ -90,44 +91,44 @@ def load_recovery_pair(
     bin_p = Path(backup_path).expanduser()
     json_p = Path(ident_json_path).expanduser()
     if not bin_p.is_file():
-        raise ValueError(f"файл бэкапа не найден: {bin_p}")
+        raise ValueError(tr(f"файл бэкапа не найден: {bin_p}"))
     if not json_p.is_file():
-        raise ValueError(f"JSON идентификаторов не найден: {json_p}")
+        raise ValueError(tr(f"JSON идентификаторов не найден: {json_p}"))
     try:
         payload = json.loads(json_p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ValueError(f"не удалось прочитать {json_p}: {exc}") from exc
+        raise ValueError(tr(f"не удалось прочитать {json_p}: {exc}")) from exc
     if not isinstance(payload, dict):
-        raise ValueError(f"{json_p}: ожидается JSON-объект")
+        raise ValueError(tr(f"{json_p}: ожидается JSON-объект"))
     raw80 = _extract_raw80(payload)
     info = parse_ident_80(raw80)
     ident = IdentificationResult(values={0x80: raw80})
     if not info.vin or not info.shopcode:
-        raise ValueError("в 1A 80 бэкапа нет VIN или Shopcode")
+        raise ValueError(tr("в 1A 80 бэкапа нет VIN или Shopcode"))
     if not ident.looks_like_mt35e:
-        raise ValueError("1A 80 бэкапа не опознан как запись MT35E/Delphi")
+        raise ValueError(tr("1A 80 бэкапа не опознан как запись MT35E/Delphi"))
 
     try:
         data = bin_p.read_bytes()
     except OSError as exc:
-        raise ValueError(f"не удалось прочитать {bin_p}: {exc}") from exc
+        raise ValueError(tr(f"не удалось прочитать {bin_p}: {exc}")) from exc
     if len(data) != MT35E_PROG_SIZE:
         raise ValueError(
-            f"размер бэкапа {len(data)} байт не равен {MT35E_PROG_SIZE} (480 КиБ)"
+            tr(f"размер бэкапа {len(data)} байт не равен {MT35E_PROG_SIZE} (480 КиБ)")
         )
     if not mt35e_verify_calibration_checksum(data):
-        raise ValueError("внутренняя КС/маркер бэкапа неверны — это не валидный образ MT35E 2.1")
+        raise ValueError(tr("внутренняя КС/маркер бэкапа неверны — это не валидный образ MT35E 2.1"))
     sha256 = hashlib.sha256(data).hexdigest()
     stored_sha = None
     backup_meta = payload.get("backup")
     if isinstance(backup_meta, dict):
         stored_sha = backup_meta.get("sha256")
     if stored_sha and str(stored_sha).lower() != sha256:
-        raise ValueError("SHA-256 файла бэкапа не совпадает с SHA-256 в _ident.json")
+        raise ValueError(tr("SHA-256 файла бэкапа не совпадает с SHA-256 в _ident.json"))
     compat = check_software_compat(data, raw80)
     if not compat.ok:
         raise ValueError(
-            "токены 1A 80 из _ident.json не совпадают с образом бэкапа: " + compat.summary
+            tr("токены 1A 80 из _ident.json не совпадают с образом бэкапа: ") + compat.summary
         )
 
     mtime = max(bin_p.stat().st_mtime, json_p.stat().st_mtime)
@@ -136,7 +137,7 @@ def load_recovery_pair(
         age_hours = max(0.0, cur - mtime) / 3600.0
         if age_hours > max_age_hours:
             raise ValueError(
-                f"бэкап слишком старый: {age_hours:.1f} ч (допускается {max_age_hours:.1f} ч)"
+                tr(f"бэкап слишком старый: {age_hours:.1f} ч (допускается {max_age_hours:.1f} ч)")
             )
     return RecoveryBackup(
         backup_path=bin_p,

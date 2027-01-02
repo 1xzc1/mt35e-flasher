@@ -8,6 +8,7 @@ the ECU is alive in normal mode and no incomplete-programming fault remains.
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
@@ -50,53 +51,53 @@ class PostProgramCheckResult:
 
     def lines(self) -> list[str]:
         if self.error:
-            return [f"✗ Пост-проверка не выполнена: {self.error}"]
+            return [tr(f"✗ Пост-проверка не выполнена: {self.error}")]
         out: list[str] = []
         mark = lambda good: "✓" if good else "✗"  # noqa: E731
         out.append(
-            f"{mark(self.vin_90_ok)} VIN 1A 90: {self.actual_vin_90 or '—'} "
-            f"(ожидалось {self.expected_vin})"
+            tr(f"{mark(self.vin_90_ok)} VIN 1A 90: {self.actual_vin_90 or '—'} "
+            f"(ожидалось {self.expected_vin})")
         )
         out.append(
-            f"{mark(self.vin_80_ok)} VIN 1A 80: {self.actual_vin_80 or '—'} "
-            f"(ожидалось {self.expected_vin})"
+            tr(f"{mark(self.vin_80_ok)} VIN 1A 80: {self.actual_vin_80 or '—'} "
+            f"(ожидалось {self.expected_vin})")
         )
         out.append(
-            f"{mark(self.shopcode_ok)} Shopcode 1A 80: {self.actual_shopcode or '—'} "
-            f"(ожидалось {self.expected_shopcode})"
+            tr(f"{mark(self.shopcode_ok)} Shopcode 1A 80: {self.actual_shopcode or '—'} "
+            f"(ожидалось {self.expected_shopcode})")
         )
         out.append(
-            f"{mark(self.prog_date_ok)} Дата программирования 1A 80: "
-            f"{self.actual_prog_date or '—'} (ожидалось {self.expected_prog_date})"
+            tr(f"{mark(self.prog_date_ok)} Дата программирования 1A 80: "
+            f"{self.actual_prog_date or '—'} (ожидалось {self.expected_prog_date})")
         )
         if self.dtc_error:
-            out.append(f"✗ DTC: не удалось прочитать — {self.dtc_error}")
+            out.append(tr(f"✗ DTC: не удалось прочитать — {self.dtc_error}"))
         elif self.dtc_clear:
-            out.append("✓ DTC: кодов неисправностей нет")
+            out.append(tr("✓ DTC: кодов неисправностей нет"))
         elif self.dtc_ok:
             codes = ", ".join(
                 f"{dtc.code_text} (status {dtc.status:#04x})" for dtc in self.pre_existing_dtcs
             )
             out.append(
-                f"✓ DTC: новых кодов нет; остались прежние (до прошивки): {codes} — "
-                "проверьте после поездки"
+                tr(f"✓ DTC: новых кодов нет; остались прежние (до прошивки): {codes} — "
+                "проверьте после поездки")
             )
         else:
             codes = ", ".join(
                 f"{dtc.code_text} (status {dtc.status:#04x})" for dtc in self.new_dtcs
             )
-            out.append(f"✗ DTC: новые коды — {codes}")
+            out.append(tr(f"✗ DTC: новые коды — {codes}"))
             if self.pre_existing_dtcs:
                 old_codes = ", ".join(d.code_text for d in self.pre_existing_dtcs)
-                out.append(f"  (до прошивки уже были: {old_codes})")
+                out.append(tr(f"  (до прошивки уже были: {old_codes})"))
         if self.ok:
-            dtc_txt = "DTC нет" if self.dtc_clear else "новых DTC нет"
+            dtc_txt = tr("DTC нет") if self.dtc_clear else tr("новых DTC нет")
             out.append(
-                "Итог: пост-проверка пройдена — ЭБУ на связи в штатном режиме, "
-                f"VIN/Shopcode/дата записаны, {dtc_txt}."
+                tr("Итог: пост-проверка пройдена — ЭБУ на связи в штатном режиме, "
+                f"VIN/Shopcode/дата записаны, {dtc_txt}.")
             )
         else:
-            out.append("Итог: пост-проверка требует внимания — см. пункты с ✗.")
+            out.append(tr("Итог: пост-проверка требует внимания — см. пункты с ✗."))
         return out
 
     def report(self) -> str:
@@ -218,21 +219,21 @@ def run_post_program_check(
     """Re-init K-line, read 1A 80/90 and DTC, compare with expected values."""
     try:
         if step is not None:
-            step("Пост-проверка: переинициализация K-line (fast init 81)…")
+            step(tr("Пост-проверка: переинициализация K-line (fast init 81)…"))
         client.start_communication("fast", timeout_ms=init_timeout_ms)
         if step is not None:
-            step("Пост-проверка: fast init 81 — выполнено")
+            step(tr("Пост-проверка: fast init 81 — выполнено"))
         ident = identify_ecu(client, ids=(0x80, 0x90), timeout_ms=timeout_ms)
         if step is not None:
             step(
-                f"Пост-проверка: 1A 80 / 1A 90 прочитаны "
-                f"(VIN {ident.vin or '—'}, shopcode {ident.shopcode or '—'}) — выполнено"
+                tr(f"Пост-проверка: 1A 80 / 1A 90 прочитаны "
+                f"(VIN {ident.vin or '—'}, shopcode {ident.shopcode or '—'}) — выполнено")
             )
     except Exception as exc:  # noqa: BLE001
         if step is not None:
-            step(f"Пост-проверка: ошибка связи — {exc}")
+            step(tr(f"Пост-проверка: ошибка связи — {exc}"))
         return _failed_result(
-            f"нет связи с ЭБУ в штатном режиме: {exc}",
+            tr(f"нет связи с ЭБУ в штатном режиме: {exc}"),
             expected_vin=expected_vin,
             expected_shopcode=expected_shopcode,
             expected_prog_date=expected_prog_date,
@@ -245,11 +246,11 @@ def run_post_program_check(
         dtc_list, variant = read_dtc_auto(client, timeout_ms=timeout_ms)
         dtcs = tuple(dtc_list)
         if step is not None:
-            step(f"Пост-проверка: DTC прочитаны ({len(dtcs)}) — выполнено")
+            step(tr(f"Пост-проверка: DTC прочитаны ({len(dtcs)}) — выполнено"))
     except Exception as exc:  # noqa: BLE001
         dtc_error = str(exc)
         if step is not None:
-            step(f"Пост-проверка: DTC не прочитаны — {exc}")
+            step(tr(f"Пост-проверка: DTC не прочитаны — {exc}"))
     return evaluate_postcheck(
         ident,
         dtcs,

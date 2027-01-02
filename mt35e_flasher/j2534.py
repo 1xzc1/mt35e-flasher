@@ -6,6 +6,7 @@ GUI list).  The native CHIPSOFT USB CDC transport works without any DLL.
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import ctypes
 import logging
@@ -196,12 +197,12 @@ def discover_j2534_dlls() -> list[J2534DllInfo]:
 
 def is_chipsoft_info(info: J2534DllInfo) -> bool:
     blob = f"{info.name} {info.vendor} {info.library}".lower()
-    return "chipsoft" in blob or "чипсофт" in blob
+    return "chipsoft" in blob or tr("чипсофт") in blob
 
 
 def is_chipsoft_path(path: str | None) -> bool:
     blob = str(path or "").lower()
-    return "chipsoft" in blob or "чипсофт" in blob
+    return "chipsoft" in blob or tr("чипсофт") in blob
 
 
 def find_chipsoft_j2534_dll() -> J2534DllInfo | None:
@@ -224,7 +225,7 @@ def pick_j2534_dll(
     """Choose a J2534 DLL: explicit path → CHIPSOFT → single installed DLL."""
     if dll_path:
         if not exists(dll_path):
-            raise TransportError(f"J2534 DLL не найдена: {dll_path}")
+            raise TransportError(tr(f"J2534 DLL не найдена: {dll_path}"))
         return os.path.abspath(dll_path)
     if dlls is _UNSET:
         dlls = discover_j2534_dlls()
@@ -238,12 +239,12 @@ def pick_j2534_dll(
     if usable:
         listing = "\n  ".join(x.label() for x in usable)
         raise TransportError(
-            "Найдено несколько J2534 DLL — выберите адаптер в GUI или укажите --dll:\n  " + listing
+            tr("Найдено несколько J2534 DLL — выберите адаптер в GUI или укажите --dll:\n  ") + listing
         )
     raise TransportError(
-        "J2534 DLL не найдена. Установите драйвер CHIPSOFT J2534 или другой J2534-1 адаптер "
+        tr("J2534 DLL не найдена. Установите драйвер CHIPSOFT J2534 или другой J2534-1 адаптер "
         "(например, Tactrix OpenPort, Scanmatik) и укажите DLL в GUI или через --dll путь_к_dll; "
-        "также можно использовать нативный USB-режим CHIPSOFT (--transport native)."
+        "также можно использовать нативный USB-режим CHIPSOFT (--transport native).")
     )
 
 
@@ -259,13 +260,13 @@ class J2534DllDevice:
         try:
             lib = ctypes.WinDLL(self._dll_path) if sys.platform == "win32" else ctypes.CDLL(self._dll_path)
         except OSError as exc:
-            raise TransportError(f"Не удалось загрузить J2534 DLL {self._dll_path}: {exc}") from exc
+            raise TransportError(tr(f"Не удалось загрузить J2534 DLL {self._dll_path}: {exc}")) from exc
         self._lib = lib
         try:
             self._bind(lib)
         except AttributeError as exc:
             raise TransportError(
-                f"{self._dll_path}: не J2534-1 DLL или неполная реализация PassThru API ({exc})"
+                tr(f"{self._dll_path}: не J2534-1 DLL или неполная реализация PassThru API ({exc})")
             ) from exc
         self._device_id = c_ulong(0)
         name_arg = device_name.encode() if device_name else None
@@ -278,8 +279,8 @@ class J2534DllDevice:
         self._dll_version = self.info
         if not self.is_chipsoft:
             log.warning(
-                "Выбран сторонний J2534 DLL %s — на MT35E не проверялся, использование на свой страх и риск "
-                "(приоритетный адаптер — CHIPSOFT J2534 Pro).",
+                tr("Выбран сторонний J2534 DLL %s — на MT35E не проверялся, использование на свой страх и риск "
+                "(приоритетный адаптер — CHIPSOFT J2534 Pro)."),
                 self._dll_path,
             )
 
@@ -347,7 +348,7 @@ class J2534DllDevice:
         return None
 
     def serial_number(self) -> bytes:
-        raise TransportError("J2534 API не предоставляет серийный номер адаптера")
+        raise TransportError(tr("J2534 API не предоставляет серийный номер адаптера"))
 
     def battery_mv(self) -> int:
         value = c_ulong(0)
@@ -364,7 +365,7 @@ class J2534DllDevice:
         try:
             return self._channels[channel]
         except KeyError:
-            raise TransportError(f"J2534: неизвестный канал {channel}") from None
+            raise TransportError(tr(f"J2534: неизвестный канал {channel}")) from None
 
     def connect(self, protocol: int, flags: int, baud: int) -> int:
         ch = c_ulong(0)
@@ -415,7 +416,7 @@ class J2534DllDevice:
         msg.TxFlags = tx_flags
         msg.DataSize = len(data)
         if not data or len(data) > DATA_SIZE:
-            raise TransportError("J2534: неверная длина сообщения", code=J2534_ERR_INVALID_MSG)
+            raise TransportError(tr("J2534: неверная длина сообщения"), code=J2534_ERR_INVALID_MSG)
         for i, b in enumerate(data):
             msg.Data[i] = b
         count = c_ulong(1)
@@ -423,7 +424,7 @@ class J2534DllDevice:
         if ret != J2534_NOERROR:
             raise self._error("PassThruWriteMsgs", ret)
         if count.value < 1:
-            raise J2534Error(J2534_ERR_TIMEOUT, "PassThruWriteMsgs", "сообщение не отправлено")
+            raise J2534Error(J2534_ERR_TIMEOUT, "PassThruWriteMsgs", tr("сообщение не отправлено"))
 
     def read(self, channel: int, max_msgs: int = 1, timeout_ms: int = 1000) -> list[Message]:
         protocol = self._protocol(channel)

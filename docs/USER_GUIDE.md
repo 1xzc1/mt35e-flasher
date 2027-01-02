@@ -3,7 +3,7 @@
 Документ описывает текущее состояние проекта (02.01.2027): CLI, GUI, подтверждённый протокол
 программирования MT35E 2.1, работу с образом/дампом, симулятор и ограничения. Полный пошаговый
 гайд по реальной прошивке с подготовкой, таймингами, `finish`/`postcheck` и восстановлением —
-в [README.md § «Полный гайд по прошивке»](../README.md#полный-гайд-по-прошивке-mt35e-21-реальный-эбу).
+в [README_RU.md § «Полный гайд по прошивке»](../README_RU.md#полный-гайд-по-прошивке-mt35e-21-реальный-эбу) (English: [README_EN.md](../README_EN.md)).
 
 ---
 
@@ -65,6 +65,18 @@ python -m mt35e_flasher gui --tab live # GUI сразу на вкладке «Li
 python -m mt35e_flasher gui --sim      # GUI с симулятором
 ```
 
+**Язык (RU/EN).** По умолчанию интерфейс и сообщения — на русском. Переключение:
+- GUI: кнопка **«🌐 English / 🌐 Русский»** в правом верхнем углу шапки. Выбор сохраняется в
+  `settings.json` (каталог данных: рядом с `backups/`/`logs/`, в портативной сборке — корень
+  пакета; при отсутствии прав — `%LOCALAPPDATA%\MT35E-Flasher`). Переключение перезапускает окно
+  в новом языке; если адаптер подключён, приложение сначала спросит подтверждение и отключит его.
+  Во время операции кнопка показывает предупреждение «дождитесь завершения».
+- CLI: `python -m mt35e_flasher --lang en …` (или `--lang ru`; можно указывать в любом месте
+  командной строки, например `finish --lang=en …`) либо переменная `MT35E_LANG=en`.
+  `--lang` действует на один запуск; `MT35E_LANG` имеет приоритет над `settings.json`.
+- Английский каталог: `mt35e_flasher/i18n_en.py` (точные строки + шаблоны f-строк с `{0}`;
+  `mt35e_flasher/i18n.py`). Если для строки нет перевода, она остаётся на русском.
+
 В репозитории: `C:\mt35e-flasher` (Windows), `mt35e-flasher/` (macOS/Linux).
 
 ---
@@ -119,6 +131,7 @@ python -m mt35e_flasher program incoming/dumps/MT35E_2.1_stock_2026-12-31.bin \
 
 | Команда | Назначение |
 |---|---|
+| `--lang ru\|en` | Язык интерфейса/сообщений на запуск (также `MT35E_LANG`); см. §3 |
 | `ports` | Последовательные порты, поиск CHIPSOFT (`0483:5740`) |
 | `info` | Адаптер, напряжение, K-line init, идентификация, DTC |
 | `ident [--ids 80-9F]` | Только идентификация `1A xx`; из `1A 80` также Shopcode и дата программирования |
@@ -765,8 +778,10 @@ mt35e_flasher/
   gui.py         Tkinter GUI: вкладки «Live данные», «Прошивка MT35E», «Редактор прошивки», guard терминала, эксперт-режим
   gui_logic.py   GUI-независимая логика: ImageReport, pre-flight, terminal_guard, КС-фикс, авто-shopcode
   editor.py      мини-редактор MT35E 2.1: системы EGR/E2, пороги вентилятора, сохранение с пересчётом КС
+  i18n.py        локализация RU/EN: tr(), каталог/шаблоны, settings.json, MT35E_LANG
+  i18n_en.py     английский каталог строк
   sim.py         виртуальный адаптер и демо-ЭБУ
-tests/           252 теста (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
+tests/           271 тест (unittest), включая GUI-логику, Tk-сценарии, мастер прошивки, редактор, Live данные, чтение MT35E, КС и J2534 C-заглушку
 docs/            USER_GUIDE.md, CHECKSUM.md, GUI_IMPROVEMENTS.md, OBD_READ_RESEARCH.md, screenshots/
 incoming/        дампы, кэш SPS, логи (в .gitignore)
 ```
@@ -774,14 +789,14 @@ incoming/        дампы, кэш SPS, логи (в .gitignore)
 Запуск тестов:
 
 ```bash
-python -m unittest discover -s tests    # 252 теста, железо не требуется
+python -m unittest discover -s tests    # 271 тест, железо не требуется
 ```
 
 Tk-сценарии (`tests/test_gui_tk.py` → `tests/gui_tk_scenarios.py`) запускаются в отдельных
 процессах (по одному Tk-root на процесс) и автоматически пропускаются, если Tk/дисплей недоступен.
 
-Проверено: macOS — `Ran 252 tests — OK (skipped=1)` (пропущен тест реального Windows API
-`test_power`). Windows 8.1, 32-bit Python 3.10.11 — `Ran 252 tests — OK (skipped=3)` (3 пропуска —
+Проверено: macOS — `Ran 271 tests — OK (skipped=1)` (пропущен тест реального Windows API
+`test_power`). Windows 8.1, 32-bit Python 3.10.11 — `Ran 271 tests — OK (skipped=3)` (3 пропуска —
 тесты POSIX-заглушки J2534; все Tk-сценарии и реальный `test_real_windows_setthreadexecutionstate`
 с `ctypes.windll.kernel32.SetThreadExecutionState` прошли).
 
@@ -861,7 +876,7 @@ Boosty: **https://boosty.to/bugaevegor**
 
 ## 13. Связанные файлы
 
-- `README.md` — краткое описание и быстрый старт.
+- `README_RU.md` / `README_EN.md` — краткое описание, быстрый старт и полный гайд по прошивке (русский / English).
 - `docs/CHECKSUM.md` — внутренняя КС калибровок MT35E 2.1: формула, поле `0x70000`, маркер `0xDC`, код ЭБУ, команда `checksum`.
 - `docs/GUI_IMPROVEMENTS.md` — предложения по улучшению GUI и статус реализации этапов.
 - `SESSION_STATE.md` — технический журнал работ, логи, детали расследований.

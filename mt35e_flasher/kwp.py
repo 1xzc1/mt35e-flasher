@@ -1,6 +1,7 @@
 """KWP2000 (ISO 14230-3) client carried over K-line via a CHIPSOFT adapter."""
 
 from __future__ import annotations
+from .i18n import tr
 
 import logging
 import threading
@@ -82,7 +83,7 @@ class NoResponseError(KwpError):
     def __init__(self, request: bytes, timeout_ms: int) -> None:
         sid = request[0] if request else 0
         super().__init__(
-            f"ЭБУ не ответил на запрос {sid:#04x} за {timeout_ms} мс",
+            tr(f"ЭБУ не ответил на запрос {sid:#04x} за {timeout_ms} мс"),
             status=c.STATUS_NO_REPLY,
         )
 
@@ -93,7 +94,7 @@ class NegativeResponseError(KwpError):
         self.nrc = nrc
         self.raw = raw
         name = NRC_DESCRIPTIONS.get(nrc, "unknownNRC")
-        super().__init__(f"ЭБУ отклонил запрос {sid:#04x}: NRC {nrc:#04x} ({name})")
+        super().__init__(tr(f"ЭБУ отклонил запрос {sid:#04x}: NRC {nrc:#04x} ({name})"))
 
 
 class KwpProtocolError(KwpError):
@@ -127,23 +128,23 @@ def parse_dtc_code(text: str) -> int:
     """Parse a DTC code like ``P0170`` (or ``0x0170``) into its 16-bit value."""
     s = text.strip().upper().replace(" ", "")
     if not s:
-        raise ValueError("пустой код DTC")
+        raise ValueError(tr("пустой код DTC"))
     if s.startswith("0X"):
         try:
             code = int(s, 16)
         except ValueError as exc:
-            raise ValueError(f"некорректный код DTC: {text!r}") from exc
+            raise ValueError(tr(f"некорректный код DTC: {text!r}")) from exc
         if not 0 <= code <= 0xFFFF:
-            raise ValueError(f"код DTC вне диапазона 16 бит: {text!r}")
+            raise ValueError(tr(f"код DTC вне диапазона 16 бит: {text!r}"))
         return code
     if len(s) != 5 or s[0] not in "PCBU" or s[1] not in "0123":
-        raise ValueError(f"некорректный код DTC: {text!r} (ожидается P0170/C1234/B0001/U0100)")
+        raise ValueError(tr(f"некорректный код DTC: {text!r} (ожидается P0170/C1234/B0001/U0100)"))
     try:
         rest = int(s[2:], 16)
     except ValueError as exc:
-        raise ValueError(f"некорректный код DTC: {text!r}") from exc
+        raise ValueError(tr(f"некорректный код DTC: {text!r}")) from exc
     if rest > 0xFFF:
-        raise ValueError(f"код DTC вне диапазона: {text!r}")
+        raise ValueError(tr(f"код DTC вне диапазона: {text!r}"))
     return ("PCBU".index(s[0]) << 14) | (int(s[1]) << 12) | rest
 
 
@@ -215,7 +216,7 @@ class KwpClient:
             return None
         parsed = decode_kline(msg.data)
         if parsed is None:
-            log.warning("Некорректный K-line кадр от адаптера: %s", format_hex(msg.data))
+            log.warning(tr("Некорректный K-line кадр от адаптера: %s"), format_hex(msg.data))
             return None
         _fmt, target, source, payload = parsed
         log.info("RX  [t=%#04x s=%#04x] %s", target, source, format_hex(payload))
@@ -302,14 +303,14 @@ class KwpClient:
                 if nrc == 0x78:  # ResponsePending: wait for the real answer.
                     pending += 1
                     if pending > 12:
-                        raise KwpProtocolError("слишком много ответов ResponsePending", resp)
-                    log.info("... ЭБУ просит подождать (NRC 0x78)")
+                        raise KwpProtocolError(tr("слишком много ответов ResponsePending"), resp)
+                    log.info(tr("... ЭБУ просит подождать (NRC 0x78)"))
                     resp = self._read_payload(timeout)
                     if resp is None:
                         raise NoResponseError(payload, timeout)
                     continue
                 if nrc == 0x21 and attempt < busy_retries:  # busyRepeatRequest
-                    log.info("... ЭБУ занят (NRC 0x21), повторяем запрос")
+                    log.info(tr("... ЭБУ занят (NRC 0x21), повторяем запрос"))
                     time.sleep(0.05)
                     break
                 self._raise_negative(resp)
@@ -317,7 +318,7 @@ class KwpClient:
                 expected = (payload[0] + 0x40) & 0xFF
                 if resp[0] != expected:
                     raise KwpProtocolError(
-                        f"неожиданный положительный ответ {resp[0]:#04x}, ожидался {expected:#04x}",
+                        tr(f"неожиданный положительный ответ {resp[0]:#04x}, ожидался {expected:#04x}"),
                         resp,
                     )
                 sid = payload[0]
@@ -327,7 +328,7 @@ class KwpClient:
                     self.comm_active = True
                 self._touch()
                 return resp
-        raise KwpError("не удалось выполнить запрос после повторов")
+        raise KwpError(tr("не удалось выполнить запрос после повторов"))
 
     def request(
         self,
@@ -352,7 +353,7 @@ class KwpClient:
                 if not self._should_recover(payload, exc, _allow_recover):
                     raise
                 log.warning(
-                    "K-line: %s — переинициализация (StartCommunication 81) и повтор %s",
+                    tr("K-line: %s — переинициализация (StartCommunication 81) и повтор %s"),
                     exc,
                     format_hex(payload),
                 )
@@ -360,7 +361,7 @@ class KwpClient:
                 try:
                     self.start_communication("fast", timeout_ms=self.recover_timeout_ms)
                 except Exception as rec_exc:  # noqa: BLE001
-                    log.warning("K-line: переинициализация не удалась: %s", rec_exc)
+                    log.warning(tr("K-line: переинициализация не удалась: %s"), rec_exc)
                     raise exc from rec_exc
                 finally:
                     self._recovering = False
@@ -396,7 +397,7 @@ class KwpClient:
                     self._touch()
                 payload = self._decode_message(reply_msg)
                 if payload is None:
-                    raise KwpProtocolError("адаптер вернул пустой/некорректный ответ на fast init")
+                    raise KwpProtocolError(tr("адаптер вернул пустой/некорректный ответ на fast init"))
             elif method == "five":
                 log.info("5-BAUD INIT -> addr %#04x", five_baud_address)
                 self._touch()
@@ -421,7 +422,7 @@ class KwpClient:
                 self._raise_negative(payload)
             if payload[0] != 0xC1:
                 raise KwpProtocolError(
-                    f"StartCommunication: неожиданный ответ {format_hex(payload)}", payload
+                    tr(f"StartCommunication: неожиданный ответ {format_hex(payload)}"), payload
                 )
             self.last_key_bytes = payload[1:3] if len(payload) >= 3 else None
             self.initialized = True
@@ -451,7 +452,7 @@ class KwpClient:
     def read_identification(self, ident: int, *, timeout_ms: int | None = None) -> bytes:
         resp = self.request(bytes([0x1A, ident & 0xFF]), timeout_ms=timeout_ms)
         if len(resp) < 2:
-            raise KwpProtocolError("слишком короткий ответ ReadEcuIdentification", resp)
+            raise KwpProtocolError(tr("слишком короткий ответ ReadEcuIdentification"), resp)
         return resp[2:]
 
     def read_dtc_by_status(
@@ -466,7 +467,7 @@ class KwpClient:
             timeout_ms=timeout_ms,
         )
         if len(resp) < 2:
-            raise KwpProtocolError("слишком короткий ответ ReadDTCByStatus", resp)
+            raise KwpProtocolError(tr("слишком короткий ответ ReadDTCByStatus"), resp)
         count = resp[1]
         body = resp[2:]
         dtcs: list[Dtc] = []
@@ -478,7 +479,7 @@ class KwpClient:
             dtcs = []
         else:
             raise KwpProtocolError(
-                f"ReadDTCByStatus: заявлено {count} кодов, но ответ {len(body)} байт", resp
+                tr(f"ReadDTCByStatus: заявлено {count} кодов, но ответ {len(body)} байт"), resp
             )
         return dtcs
 
@@ -494,10 +495,10 @@ class KwpClient:
         lid = local_id & 0xFF
         resp = self.request(bytes([0x21, lid]) + params)
         if len(resp) < 2:
-            raise KwpProtocolError("слишком короткий ответ ReadDataByLocalIdentifier", resp)
+            raise KwpProtocolError(tr("слишком короткий ответ ReadDataByLocalIdentifier"), resp)
         if resp[1] != lid:
             raise KwpProtocolError(
-                f"ReadDataByLocalIdentifier: в ответе localId {resp[1]:#04x}, запрошен {lid:#04x}", resp
+                tr(f"ReadDataByLocalIdentifier: в ответе localId {resp[1]:#04x}, запрошен {lid:#04x}"), resp
             )
         return resp[2:]
 
@@ -534,7 +535,7 @@ class KwpClient:
     @staticmethod
     def _parse_max_block(resp: bytes) -> int:
         if len(resp) < 3:
-            raise KwpProtocolError("слишком короткий ответ на RequestUpload/Download", resp)
+            raise KwpProtocolError(tr("слишком короткий ответ на RequestUpload/Download"), resp)
         lfi = resp[1]
         values: list[int] = []
         for n in (lfi >> 4, lfi & 0x0F):
@@ -543,7 +544,7 @@ class KwpClient:
         for value in values:
             if value > 0:
                 return value
-        raise KwpProtocolError(f"не удалось разобрать maxNumberOfBlockLength (LFI={lfi:#04x})", resp)
+        raise KwpProtocolError(tr(f"не удалось разобрать maxNumberOfBlockLength (LFI={lfi:#04x})"), resp)
 
     def request_upload(
         self, address: int, size: int, *, alfid: int = 0x44, dfi: int = 0x00, timeout_ms: int | None = None

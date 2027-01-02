@@ -1,6 +1,7 @@
 """Firmware image handling: BIN/Intel HEX loading, saving, comparing, hashing."""
 
 from __future__ import annotations
+from .i18n import tr
 
 import hashlib
 import os
@@ -40,10 +41,10 @@ def parse_size(text: str | int) -> int:
 
 def format_size(n: int) -> str:
     if n % (1024 * 1024) == 0:
-        return f"{n // (1024 * 1024)} МиБ ({n} байт)"
+        return tr(f"{n // (1024 * 1024)} МиБ ({n} байт)")
     if n % 1024 == 0:
-        return f"{n // 1024} КиБ ({n} байт)"
-    return f"{n} байт"
+        return tr(f"{n // 1024} КиБ ({n} байт)")
+    return tr(f"{n} байт")
 
 
 def parse_int(text: str | int) -> int:
@@ -62,18 +63,18 @@ def load_intel_hex(text: str) -> bytes:
         if not line:
             continue
         if not line.startswith(":"):
-            raise FirmwareError(f"Intel HEX: строка {lineno} не начинается с ':'")
+            raise FirmwareError(tr(f"Intel HEX: строка {lineno} не начинается с ':'"))
         try:
             data = bytes.fromhex(line[1:])
         except ValueError as exc:
-            raise FirmwareError(f"Intel HEX: некорректный hex в строке {lineno}") from exc
+            raise FirmwareError(tr(f"Intel HEX: некорректный hex в строке {lineno}")) from exc
         if len(data) < 5:
-            raise FirmwareError(f"Intel HEX: слишком короткая строка {lineno}")
+            raise FirmwareError(tr(f"Intel HEX: слишком короткая строка {lineno}"))
         count = data[0]
         if len(data) != count + 5:
-            raise FirmwareError(f"Intel HEX: неверная длина записи в строке {lineno}")
+            raise FirmwareError(tr(f"Intel HEX: неверная длина записи в строке {lineno}"))
         if (sum(data) & 0xFF) != 0:
-            raise FirmwareError(f"Intel HEX: неверная контрольная сумма в строке {lineno}")
+            raise FirmwareError(tr(f"Intel HEX: неверная контрольная сумма в строке {lineno}"))
         addr = (data[1] << 8) | data[2]
         rtype = data[3]
         payload = data[4 : 4 + count]
@@ -86,18 +87,18 @@ def load_intel_hex(text: str) -> bytes:
             break
         elif rtype == 0x02:
             if count != 2:
-                raise FirmwareError(f"Intel HEX: плохая запись типа 02 в строке {lineno}")
+                raise FirmwareError(tr(f"Intel HEX: плохая запись типа 02 в строке {lineno}"))
             upper = int.from_bytes(payload, "big") << 4
         elif rtype == 0x04:
             if count != 2:
-                raise FirmwareError(f"Intel HEX: плохая запись типа 04 в строке {lineno}")
+                raise FirmwareError(tr(f"Intel HEX: плохая запись типа 04 в строке {lineno}"))
             upper = int.from_bytes(payload, "big") << 16
         elif rtype in (0x03, 0x05):
             continue
         else:
-            raise FirmwareError(f"Intel HEX: неизвестный тип записи {rtype:#04x} в строке {lineno}")
+            raise FirmwareError(tr(f"Intel HEX: неизвестный тип записи {rtype:#04x} в строке {lineno}"))
     if not memory:
-        raise FirmwareError("Intel HEX: нет данных")
+        raise FirmwareError(tr("Intel HEX: нет данных"))
     start = min(memory)
     end = max(memory) + 1
     # Shift so the image starts at offset 0; gaps are erased-flash (0xFF).
@@ -173,18 +174,18 @@ class FirmwareImage:
 def load_firmware(path: str | os.PathLike[str]) -> FirmwareImage:
     p = Path(path)
     if not p.exists():
-        raise FirmwareError(f"файл не найден: {p}")
+        raise FirmwareError(tr(f"файл не найден: {p}"))
     raw = p.read_bytes()
     if p.suffix.lower() == ".hex" or raw.lstrip()[:1] == b":":
         try:
             text = raw.decode("ascii")
             data = load_intel_hex(text)
         except UnicodeDecodeError as exc:
-            raise FirmwareError(f"{p}: не удалось прочитать Intel HEX как ASCII") from exc
+            raise FirmwareError(tr(f"{p}: не удалось прочитать Intel HEX как ASCII")) from exc
     else:
         data = raw
     if not data:
-        raise FirmwareError(f"{p}: пустой файл")
+        raise FirmwareError(tr(f"{p}: пустой файл"))
     return FirmwareImage(data=data, name=p.name)
 
 
@@ -192,12 +193,12 @@ def firmware_warnings(img: FirmwareImage) -> list[str]:
     warnings: list[str] = []
     if img.size != 512 * 1024:
         warnings.append(
-            f"размер образа {format_size(img.size)} не равен стандартным 512 КиБ (524288 байт)"
+            tr(f"размер образа {format_size(img.size)} не равен стандартным 512 КиБ (524288 байт)")
         )
     if img.size > 1024 * 1024:
-        warnings.append("размер больше 1 МиБ — это больше ёмкости AM29BL802CB")
+        warnings.append(tr("размер больше 1 МиБ — это больше ёмкости AM29BL802CB"))
     if img.data and all(b == 0xFF for b in img.data[: min(len(img.data), 4096)]):
-        warnings.append("начало образа заполнено 0xFF — возможно, это пустой дамп или неверный файл")
+        warnings.append(tr("начало образа заполнено 0xFF — возможно, это пустой дамп или неверный файл"))
     if img.data and all(b == 0x00 for b in img.data[: min(len(img.data), 4096)]):
-        warnings.append("начало образа заполнено 0x00 — возможно, это не прошивка ЭБУ")
+        warnings.append(tr("начало образа заполнено 0x00 — возможно, это не прошивка ЭБУ"))
     return warnings

@@ -933,7 +933,149 @@ def scenario_recovery_gui() -> None:
         _close_app(app, patches)
 
 
+def scenario_language_en() -> None:
+    import re
+    import tkinter as tk
+    from tkinter import ttk
+    from mt35e_flasher.i18n import set_language
+
+    set_language("en")
+    app, patches, mocks = _open_app(sim=True)
+    try:
+        tabs = _tabs(app)
+        assert "ECU: identification and fault codes" in tabs, tabs
+        assert "Live data" in tabs, tabs
+        assert "MT35E Flashing" in tabs, tabs
+        assert "Firmware editor" in tabs, tabs
+        assert "KWP2000 (experimental)" in tabs, tabs
+        assert "Terminal and log" in tabs, tabs
+        assert app.btn_lang.cget("text") == "🌐 Русский", app.btn_lang.cget("text")
+        assert app.connect_btn.cget("text") == "Connect", app.connect_btn.cget("text")
+        assert app.disconnect_btn.cget("text") == "Disconnect"
+        assert app.btn_ident.cget("text") == "Identify ECU"
+        assert app.btn_donate.cget("text") == "☕ Buy the author a coffee"
+        assert "SIMULATOR" in app.mode_banner_var.get(), app.mode_banner_var.get()
+        assert "SIMULATOR" in app.root.title(), app.root.title()
+        sub_tabs = [app.mt35e_sub_nb.tab(t, "text").strip() for t in app.mt35e_sub_nb.tabs()]
+        assert "Flashing wizard (step-by-step)" in sub_tabs, sub_tabs
+        assert "Checks (unlock / image / pre-flight)" in sub_tabs, sub_tabs
+        # Only the language-switch button itself may keep the other language name.
+        cyr = re.compile(r"[А-Яа-яЁё]")
+        leftovers: list[str] = []
+
+        def walk(w) -> None:
+            try:
+                keys = w.keys()
+            except Exception:  # noqa: BLE001
+                keys = []
+            for opt in ("text", "label"):
+                if opt in keys:
+                    try:
+                        v = w.cget(opt)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(v, str) and cyr.search(v) and v != "🌐 Русский":
+                        leftovers.append(v)
+            if isinstance(w, ttk.Notebook):
+                for t in w.tabs():
+                    v = w.tab(t, "text")
+                    if isinstance(v, str) and cyr.search(v):
+                        leftovers.append(v)
+            for child in w.winfo_children():
+                walk(child)
+
+        walk(app.root)
+        for name, val in vars(app).items():
+            if isinstance(val, tk.Variable):
+                try:
+                    text = str(val.get())
+                except Exception:  # noqa: BLE001
+                    continue
+                if cyr.search(text):
+                    leftovers.append(f"{name}={text}")
+        assert not leftovers, leftovers[:20]
+    finally:
+        _close_app(app, patches)
+        set_language("ru")
+
+
+def scenario_language_toggle() -> None:
+    from mt35e_flasher import i18n
+
+    i18n.set_language("ru")
+    app, patches, mocks = _open_app(sim=True)
+    try:
+        assert app.btn_lang.cget("text") == "🌐 English", app.btn_lang.cget("text")
+        assert app.connect_btn.cget("text") == "Подключиться"
+        app.btn_lang.invoke()
+        assert app.relaunch_requested is True
+        assert i18n.get_language() == "en"
+        settings = app.data_root / "settings.json"
+        assert settings.exists(), settings
+        assert i18n.read_saved_language(app.data_root) == "en"
+        assert not mocks[2].called, mocks[2].call_args
+    finally:
+        _close_app(app, patches)
+        i18n.set_language("ru")
+
+
+def scenario_wizard_en() -> None:
+    import re
+    from mt35e_flasher.i18n import set_language
+
+    set_language("en")
+    app, patches, mocks = _open_app(sim=True)
+    showerror, showinfo, askyesno = mocks[0], mocks[1], mocks[3]
+    cyr = re.compile(r"[А-Яа-яЁё]")
+    try:
+        app.mt35e_sub_nb.select(app.tab_program_wizard)
+        app.image_path_var.set(str(STOCK))
+        app._do_image_check()
+        app.root.update()
+        app._on_connect()
+        _pump(app, lambda: not app.busy and app.session is not None)
+        app._do_preflight()
+        _pump(app, lambda: not app.busy)
+        for key in ("charger", "voltage", "laptop_power", "adapter_connected", "sps_closed", "ignition_on"):
+            app.prog_check_vars[key].set(True)
+        app._refresh_program_state()
+        app.root.update()
+        assert "Ready to flash" in app.prog_ready_var.get(), app.prog_ready_var.get()
+        askyesno.return_value = True
+        app._do_program()
+        _pump(app, lambda: not app.busy and app._last_program_result is not None, timeout=25.0)
+        app._do_postcheck()
+        _pump(app, lambda: not app.busy and app._postcheck_result is not None, timeout=15.0)
+        assert app._postcheck_result is not None and app._postcheck_result.ok
+        steps = app.prog_steps_text.get("1.0", "end")
+        assert "Session 10 85 — done" in steps, steps
+        assert "Routine 31 02 (check) — done" in steps, steps
+        assert "Final communication stop 82 — done" in steps, steps
+        result = app.prog_result_text.get("1.0", "end")
+        assert "Result: post-check passed" in result, result
+        for name, text in {
+            "image": app.prog_image_summary_var.get(),
+            "preflight": app.preflight_text.get("1.0", "end"),
+            "preflight_var": app.prog_preflight_var.get(),
+            "ready": app.prog_ready_var.get(),
+            "steps": steps,
+            "result": result,
+            "progress": app.prog_progress_var.get(),
+            "log": app.log_text.get("1.0", "end"),
+            "shop_hint": app.prog_shopcode_hint_var.get(),
+        }.items():
+            bad = [line for line in text.splitlines() if cyr.search(line)]
+            assert not bad, (name, bad[:5])
+        assert not showerror.called, showerror.call_args
+    finally:
+        _close_app(app, patches)
+        set_language("ru")
+
+
 _SCENARIOS = {
+    "wizard_en": scenario_wizard_en,
+    "language_en": scenario_language_en,
+    "language_toggle": scenario_language_toggle,
     "real": scenario_real,
     "sim": scenario_sim,
     "live": scenario_live_initial,

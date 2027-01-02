@@ -25,6 +25,7 @@ All functions in this module are strictly read-only: they only issue
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import csv
 import time
@@ -120,7 +121,9 @@ class LiveFrame:
     def summary_line(self) -> str:
         parts: list[str] = []
         for ch in LIVE_CHANNELS:
-            parts.append(f"{ch.title.split(' (')[0]}: {self.formatted(ch.key)} {ch.unit}".strip())
+            parts.append(
+                f"{tr(ch.title).split(' (')[0]}: {self.formatted(ch.key)} {tr(ch.unit)}".strip()
+            )
         return " | ".join(parts)
 
 
@@ -160,8 +163,8 @@ def fan_stage_from_raw(raw: bytes) -> int:
 
 def fan_stage_title(stage: int) -> str:
     if stage <= 0:
-        return "ВЫКЛ"
-    return f"ВКЛ · ступень {stage}"
+        return tr("ВЫКЛ")
+    return tr(f"ВКЛ · ступень {stage}")
 
 
 @dataclass(frozen=True)
@@ -177,12 +180,12 @@ class FanEvent:
     def describe(self) -> str:
         ect = f"ECT {self.ect_c:.0f} °C" if self.ect_c is not None else "ECT —"
         if self.kind == "on":
-            return f"ВКЛ (ступень {self.stage}) при {ect}"
+            return tr(f"ВКЛ (ступень {self.stage}) при {ect}")
         if self.kind == "off":
-            return f"ВЫКЛ при {ect} (была ступень {self.previous_stage})"
+            return tr(f"ВЫКЛ при {ect} (была ступень {self.previous_stage})")
         if self.kind == "up":
-            return f"ступень {self.previous_stage} → {self.stage} при {ect}"
-        return f"ступень {self.previous_stage} → {self.stage} (снижение) при {ect}"
+            return tr(f"ступень {self.previous_stage} → {self.stage} при {ect}")
+        return tr(f"ступень {self.previous_stage} → {self.stage} (снижение) при {ect}")
 
 
 class FanDetector:
@@ -236,13 +239,13 @@ class FanDetector:
         return event
 
     def status_text(self) -> str:
-        parts = [f"Вентилятор: {fan_stage_title(self.stage)}"]
+        parts = [tr(f"Вентилятор: {fan_stage_title(self.stage)}")]
         if self.last_on_ect_c is not None:
-            parts.append(f"вкл при {self.last_on_ect_c:.0f} °C")
+            parts.append(tr(f"вкл при {self.last_on_ect_c:.0f} °C"))
         if self.last_off_ect_c is not None:
-            parts.append(f"выкл при {self.last_off_ect_c:.0f} °C")
+            parts.append(tr(f"выкл при {self.last_off_ect_c:.0f} °C"))
         if self.last_on_ect_c is None and self.last_off_ect_c is None:
-            parts.append("переходы ещё не зафиксированы")
+            parts.append(tr("переходы ещё не зафиксированы"))
         return " · ".join(parts)
 
 
@@ -283,7 +286,7 @@ def read_live_frame(client: KwpClient, local_id: int = LIVE_LOCAL_ID) -> LiveFra
     """Read and decode one live-data frame. Read-only (KWP service 0x21)."""
     data = client.read_data_by_local_id(local_id)
     if not data:
-        raise KwpProtocolError("пустой ответ ReadDataByLocalIdentifier")
+        raise KwpProtocolError(tr("пустой ответ ReadDataByLocalIdentifier"))
     return decode_live_frame(data, local_id=local_id)
 
 
@@ -306,10 +309,10 @@ def format_frame_hex(data: bytes, *, width: int = 16) -> str:
 def format_changed_bytes(previous: bytes | None, current: bytes, *, limit: int = 24) -> str:
     """Human-readable list of changed byte positions, e.g. ``39: 3E→3F``."""
     if previous is None:
-        return "ожидание следующего кадра для сравнения…"
+        return tr("ожидание следующего кадра для сравнения…")
     positions = changed_offsets(previous, current)
     if not positions:
-        return "изменений нет"
+        return tr("изменений нет")
     parts: list[str] = []
     for pos in positions[:limit]:
         old = previous[pos] if pos < len(previous) else None
@@ -319,8 +322,8 @@ def format_changed_bytes(previous: bytes | None, current: bytes, *, limit: int =
         else:
             parts.append(f"{pos:02X}: {old:02X}→{new:02X}")
     if len(positions) > limit:
-        parts.append(f"… ещё {len(positions) - limit}")
-    return f"изменилось байт: {len(positions)} — " + ", ".join(parts)
+        parts.append(tr(f"… ещё {len(positions) - limit}"))
+    return tr(f"изменилось байт: {len(positions)} — ") + ", ".join(parts)
 
 
 # A buffered sample is (wall clock seconds, elapsed seconds, decoded frame).

@@ -1,6 +1,7 @@
 """Connection helpers: open the adapter, connect K-line and start KWP2000."""
 
 from __future__ import annotations
+from .i18n import tr
 
 import logging
 import sys
@@ -72,20 +73,20 @@ class EcuSession:
                 resp = client.send_raw(b"\x3e", timeout_ms=self.keepalive_timeout_ms)
                 if resp is None:
                     log.warning(
-                        "TesterPresent (keepalive): ЭБУ не ответил — связь потеряна; "
-                        "следующий запрос заново откроет сессию (StartCommunication 81)"
+                        tr("TesterPresent (keepalive): ЭБУ не ответил — связь потеряна; "
+                        "следующий запрос заново откроет сессию (StartCommunication 81)")
                     )
                     client.comm_active = False
                 elif resp[:1] != b"\x7e":
                     log.warning(
-                        "TesterPresent (keepalive): неожиданный ответ %s — сессия будет переоткрыта",
+                        tr("TesterPresent (keepalive): неожиданный ответ %s — сессия будет переоткрыта"),
                         resp.hex(" ").upper(),
                     )
                     client.comm_active = False
                 else:
                     log.debug("TesterPresent (keepalive): OK")
             except Exception as exc:  # noqa: BLE001
-                log.debug("TesterPresent (keepalive): ошибка %s", exc)
+                log.debug(tr("TesterPresent (keepalive): ошибка %s"), exc)
             finally:
                 lock.release()
 
@@ -165,7 +166,7 @@ def _prepare_klink_channel(
         try:
             device.set_config(channel, [(c.CFG_P1_MAX, p1_max)])
         except Exception as exc:  # noqa: BLE001
-            log.warning("Не удалось применить P1_MAX=%d: %s", p1_max, exc)
+            log.warning(tr("Не удалось применить P1_MAX=%d: %s"), p1_max, exc)
         device.pass_all(channel)
         client = KwpClient(device, channel, target=target, source=source, timeout_ms=request_timeout_ms)
         if auto_recover is None:
@@ -193,13 +194,13 @@ def check_battery(device: ChipSoftDevice) -> tuple[int, str | None]:
     try:
         mv = device.battery_mv()
     except Exception as exc:  # noqa: BLE001
-        return 0, f"не удалось измерить напряжение: {exc}"
+        return 0, tr(f"не удалось измерить напряжение: {exc}")
     if mv < 500:
-        return mv, "напряжение на OBD pin 16 почти нулевое — адаптер питается только от USB?"
+        return mv, tr("напряжение на OBD pin 16 почти нулевое — адаптер питается только от USB?")
     if mv < 11_000:
-        return mv, f"низкое напряжение {mv / 1000:.2f} В — зарядите АКБ/включите зажигание"
+        return mv, tr(f"низкое напряжение {mv / 1000:.2f} В — зарядите АКБ/включите зажигание")
     if mv > 15_000:
-        return mv, f"высокое напряжение {mv / 1000:.2f} В — проверьте питание"
+        return mv, tr(f"высокое напряжение {mv / 1000:.2f} В — проверьте питание")
     return mv, None
 
 
@@ -219,10 +220,10 @@ def ensure_flash_voltage(
     mv, warn = check_battery(device)
     if mv <= 0:
         detail = f": {warn}" if warn else ""
-        raise FlashError(f"не удалось измерить напряжение{detail} — запись отменена")
+        raise FlashError(tr(f"не удалось измерить напряжение{detail} — запись отменена"))
     if mv < min_mv and not allow_low:
         raise FlashError(
-            f"напряжение {mv / 1000.0:.2f} В ниже {min_mv / 1000.0:.1f} В — запись отменена"
+            tr(f"напряжение {mv / 1000.0:.2f} В ниже {min_mv / 1000.0:.1f} В — запись отменена")
         )
     return mv, warn
 
@@ -246,7 +247,7 @@ def open_native(
 ) -> EcuSession:
     """Open a real CHIPSOFT adapter over USB CDC and start KWP2000 on K-line."""
     port_name = pick_port(port)
-    log.info("Открываю CHIPSOFT адаптер на %s ...", port_name)
+    log.info(tr("Открываю CHIPSOFT адаптер на %s ..."), port_name)
     byte_port = SerialBytePort(port_name, baudrate=serial_baud)
     try:
         device = ChipSoftDevice(byte_port, check_firmware=check_firmware, label=port_name)
@@ -256,12 +257,12 @@ def open_native(
         except Exception:
             pass
         raise
-    log.info("Адаптер: %s", device.summary())
+    log.info(tr("Адаптер: %s"), device.summary())
     mv, warn = check_battery(device)
     if mv:
-        log.info("Напряжение на OBD pin 16: %.2f В", mv / 1000.0)
+        log.info(tr("Напряжение на OBD pin 16: %.2f В"), mv / 1000.0)
     if warn:
-        log.warning("Внимание: %s", warn)
+        log.warning(tr("Внимание: %s"), warn)
     try:
         session = _prepare_klink_channel(
             device,
@@ -303,14 +304,14 @@ def open_j2534(
     auto_recover: bool | None = None,
 ) -> EcuSession:
     """Open a CHIPSOFT (or compatible) J2534 DLL on Windows and start KWP2000."""
-    log.info("Открываю J2534 DLL ...")
+    log.info(tr("Открываю J2534 DLL ..."))
     device = J2534DllDevice(dll_path)
-    log.info("Адаптер: %s", device.summary())
+    log.info(tr("Адаптер: %s"), device.summary())
     mv, warn = check_battery(device)
     if mv:
-        log.info("Напряжение на OBD pin 16: %.2f В", mv / 1000.0)
+        log.info(tr("Напряжение на OBD pin 16: %.2f В"), mv / 1000.0)
     if warn:
-        log.warning("Внимание: %s", warn)
+        log.warning(tr("Внимание: %s"), warn)
     try:
         session = _prepare_klink_channel(
             device,

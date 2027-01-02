@@ -7,6 +7,7 @@ is not publicly documented; the read/write routines below are therefore
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import logging
 import time
@@ -94,7 +95,7 @@ class FlashCancelled(FlashError):
 
 def _check_cancel(cancel: CancelFn | None) -> None:
     if cancel is not None and cancel():
-        raise FlashCancelled("операция отменена пользователем")
+        raise FlashCancelled(tr("операция отменена пользователем"))
 
 
 def _ascii_runs(data: bytes, min_len: int = 3) -> list[str]:
@@ -232,7 +233,7 @@ class IdentificationResult:
             shown = decode_ident_value(self.values[ident], ident)
             out.append(f"  0x{ident:02X} {label:<22} : {shown}  [{format_hex(self.values[ident])}]")
         if not self.values:
-            out.append("  (ЭБУ не вернул ни одного идентификатора штатными запросами 1A 80..9F)")
+            out.append(tr("  (ЭБУ не вернул ни одного идентификатора штатными запросами 1A 80..9F)"))
         return out
 
 
@@ -280,7 +281,7 @@ def read_dtc_auto(
             last = exc
     if last is not None:
         raise last
-    raise FlashError("не удалось прочитать коды неисправностей")
+    raise FlashError(tr("не удалось прочитать коды неисправностей"))
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +331,7 @@ def mt35e_image_checksum(data: bytes) -> int:
 def mt35e_word_sum16(data: bytes) -> int:
     """Sum of little-endian 16-bit words over *data* modulo 65536."""
     if len(data) % 2:
-        raise FlashError("для 16-битной суммы нужна чётная длина данных")
+        raise FlashError(tr("для 16-битной суммы нужна чётная длина данных"))
     total = 0
     for i in range(0, len(data), 2):
         total += data[i] | (data[i + 1] << 8)
@@ -340,7 +341,7 @@ def mt35e_word_sum16(data: bytes) -> int:
 def _require_prog_size(data: bytes) -> None:
     if len(data) != MT35E_PROG_SIZE:
         raise FlashError(
-            f"образ MT35E должен быть {MT35E_PROG_SIZE} байт (0x78000, 480 КиБ), получено {len(data)}"
+            tr(f"образ MT35E должен быть {MT35E_PROG_SIZE} байт (0x78000, 480 КиБ), получено {len(data)}")
         )
 
 
@@ -402,9 +403,9 @@ def mt35e_fix_calibration_checksum(data: bytes) -> bytes:
     marker = mt35e_calibration_marker(data)
     if marker != MT35E_CAL_CHECKSUM_MARKER:
         raise FlashError(
-            f"неподдерживаемый формат калибровочного блока: маркер {marker:#04x} "
+            tr(f"неподдерживаемый формат калибровочного блока: маркер {marker:#04x} "
             f"по смещению {MT35E_CAL_CHECKSUM_MARKER_OFFSET:#x}, "
-            f"ожидается {MT35E_CAL_CHECKSUM_MARKER:#04x} (MT35E 2.1)"
+            f"ожидается {MT35E_CAL_CHECKSUM_MARKER:#04x} (MT35E 2.1)")
         )
     fixed = bytearray(data)
     off = MT35E_CAL_CHECKSUM_OFFSET
@@ -450,8 +451,8 @@ def read_ecu_ident_80(client: KwpClient) -> Ident80Info:
     info = parse_ident_80(raw)
     if not info.shopcode and not info.vin:
         raise FlashError(
-            "ответ 1A 80 не распознан как запись MT35E (нет VIN/shopcode); "
-            f"получено {format_hex(raw[:32])}…"
+            tr("ответ 1A 80 не распознан как запись MT35E (нет VIN/shopcode); "
+            f"получено {format_hex(raw[:32])}…")
         )
     return info
 
@@ -461,7 +462,7 @@ def read_ecu_shopcode(client: KwpClient) -> str:
     info = read_ecu_ident_80(client)
     if not info.shopcode:
         raise FlashError(
-            "shopcode не найден в ответе 1A 80 (ожидались 10 ASCII-символов по смещению 17..26)"
+            tr("shopcode не найден в ответе 1A 80 (ожидались 10 ASCII-символов по смещению 17..26)")
         )
     return info.shopcode
 
@@ -481,12 +482,12 @@ def read_ecu_vin(client: KwpClient) -> str:
             return raw[:17].decode("ascii")
     except Exception as exc:  # noqa: BLE001
         log.debug("1A 80 VIN read failed: %s", exc)
-    raise FlashError("не удалось прочитать VIN (1A 90/1A 80); укажите VIN явно")
+    raise FlashError(tr("не удалось прочитать VIN (1A 90/1A 80); укажите VIN явно"))
 
 
 def _check_session_response(resp: bytes, sub: int, title: str) -> None:
     if len(resp) < 2 or resp[0] != 0x50 or resp[1] != sub:
-        raise KwpProtocolError(f"{title}: неожиданный ответ {format_hex(resp)}", resp)
+        raise KwpProtocolError(tr(f"{title}: неожиданный ответ {format_hex(resp)}"), resp)
 
 
 def mt35e_unlock(
@@ -506,25 +507,25 @@ def mt35e_unlock(
     try:
         resp = client.request(b"\x10\x85", timeout_ms=timeout_ms)
         _check_session_response(resp, 0x85, "StartDiagnosticSession 10 85")
-        _prog_step(step, "Сессия 10 85 — выполнено")
+        _prog_step(step, tr("Сессия 10 85 — выполнено"))
 
         resp = client.request(b"\x27\x01", timeout_ms=timeout_ms)
         if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
-            raise KwpProtocolError(f"27 01: неожиданный ответ {format_hex(resp)}", resp)
+            raise KwpProtocolError(tr(f"27 01: неожиданный ответ {format_hex(resp)}"), resp)
         seed = int.from_bytes(resp[2:4], "big")
-        _prog_step(step, f"SecurityAccess 27 01: seed {format_hex(resp[2:4])} — выполнено")
+        _prog_step(step, tr(f"SecurityAccess 27 01: seed {format_hex(resp[2:4])} — выполнено"))
 
         key = mt35e_security_key(seed)
         resp = client.request(b"\x27\x02" + key, timeout_ms=timeout_ms)
         if len(resp) < 2 or resp[0] != 0x67 or resp[1] != 0x02:
-            raise KwpProtocolError(f"27 02: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"SecurityAccess 27 02: ключ {format_hex(key)} принят — выполнено")
+            raise KwpProtocolError(tr(f"27 02: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr(f"SecurityAccess 27 02: ключ {format_hex(key)} принят — выполнено"))
 
         if reset:
             resp = client.request(b"\x11\x01", timeout_ms=timeout_ms)
             if not resp or resp[0] != 0x51:
-                raise KwpProtocolError(f"ECU reset 11 01: неожиданный ответ {format_hex(resp)}", resp)
-            _prog_step(step, "Сброс ЭБУ 11 01 — выполнено")
+                raise KwpProtocolError(tr(f"ECU reset 11 01: неожиданный ответ {format_hex(resp)}"), resp)
+            _prog_step(step, tr("Сброс ЭБУ 11 01 — выполнено"))
         return key
     finally:
         client.long_format = old_long
@@ -554,11 +555,11 @@ def mt35e_read_flash(
     reset at the end.
     """
     if base < 0 or base > 0xFFFFFF:
-        raise FlashError(f"адрес {base:#x} не помещается в 3 байта")
+        raise FlashError(tr(f"адрес {base:#x} не помещается в 3 байта"))
     if size <= 0 or base + size > 0x1000000:
-        raise FlashError(f"некорректный диапазон чтения: {base:#x} + {size:#x}")
+        raise FlashError(tr(f"некорректный диапазон чтения: {base:#x} + {size:#x}"))
     if not (1 <= block_size <= MT35E_PROG_BLOCK_SIZE):
-        raise FlashError(f"размер блока должен быть 1..{MT35E_PROG_BLOCK_SIZE}, получено {block_size}")
+        raise FlashError(tr(f"размер блока должен быть 1..{MT35E_PROG_BLOCK_SIZE}, получено {block_size}"))
     retries = max(0, int(retries))
     old_long = client.long_format
     old_auto_recover = client.auto_recover
@@ -572,18 +573,18 @@ def mt35e_read_flash(
         resp = client.request(b"\x10\x85", timeout_ms=timeout_ms)
         _check_session_response(resp, 0x85, "StartDiagnosticSession 10 85")
         client.auto_recover = False
-        _prog_step(step, "Сессия 10 85 — выполнено")
+        _prog_step(step, tr("Сессия 10 85 — выполнено"))
 
         resp = client.request(b"\x27\x01", timeout_ms=timeout_ms)
         if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
-            raise KwpProtocolError(f"27 01: неожиданный ответ {format_hex(resp)}", resp)
+            raise KwpProtocolError(tr(f"27 01: неожиданный ответ {format_hex(resp)}"), resp)
         seed = int.from_bytes(resp[2:4], "big")
-        _prog_step(step, f"SecurityAccess 27 01: seed {format_hex(resp[2:4])} — выполнено")
+        _prog_step(step, tr(f"SecurityAccess 27 01: seed {format_hex(resp[2:4])} — выполнено"))
         key = mt35e_security_key(seed)
         resp = client.request(b"\x27\x02" + key, timeout_ms=timeout_ms)
         if len(resp) < 2 or resp[0] != 0x67 or resp[1] != 0x02:
-            raise KwpProtocolError(f"27 02: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"SecurityAccess 27 02: ключ {format_hex(key)} принят — выполнено")
+            raise KwpProtocolError(tr(f"27 02: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr(f"SecurityAccess 27 02: ключ {format_hex(key)} принят — выполнено"))
 
         data = bytearray()
         offset = 0
@@ -602,18 +603,18 @@ def mt35e_read_flash(
                 except NoResponseError:
                     if attempt >= retries:
                         raise FlashError(
-                            f"чтение {address:#08x} ({chunk_len} байт): нет ответа после "
-                            f"{retries + 1} попыт(ок)"
+                            tr(f"чтение {address:#08x} ({chunk_len} байт): нет ответа после "
+                            f"{retries + 1} попыт(ок)")
                         )
             assert resp is not None
             if not resp or resp[0] != 0x63:
                 raise KwpProtocolError(
-                    f"23 {address:#08x}: неожиданный ответ {format_hex(resp[:24])}", resp
+                    tr(f"23 {address:#08x}: неожиданный ответ {format_hex(resp[:24])}"), resp
                 )
             payload = resp[1:]
             if len(payload) != chunk_len:
                 raise KwpProtocolError(
-                    f"23 {address:#08x}: ожидалось {chunk_len} байт, получено {len(payload)}",
+                    tr(f"23 {address:#08x}: ожидалось {chunk_len} байт, получено {len(payload)}"),
                     resp,
                 )
             data.extend(payload)
@@ -621,13 +622,13 @@ def mt35e_read_flash(
             blocks += 1
             if progress:
                 progress(offset, size)
-        _prog_step(step, f"Чтение FLASH: {size} байт, {blocks} блоков — выполнено")
+        _prog_step(step, tr(f"Чтение FLASH: {size} байт, {blocks} блоков — выполнено"))
 
         if reset:
             resp = client.request(b"\x11\x01", timeout_ms=timeout_ms)
             if not resp or resp[0] != 0x51:
-                raise KwpProtocolError(f"ECU reset 11 01: неожиданный ответ {format_hex(resp)}", resp)
-            _prog_step(step, "Сброс ЭБУ 11 01 — выполнено")
+                raise KwpProtocolError(tr(f"ECU reset 11 01: неожиданный ответ {format_hex(resp)}"), resp)
+            _prog_step(step, tr("Сброс ЭБУ 11 01 — выполнено"))
         return bytes(data)
     finally:
         client.long_format = old_long
@@ -647,9 +648,9 @@ class MT35EProgrammingResult:
 
     def summary(self) -> str:
         return (
-            f"запись {self.bytes_written} байт ({self.blocks} блоков), "
+            tr(f"запись {self.bytes_written} байт ({self.blocks} блоков), "
             f"контрольная сумма {self.checksum:04X}, ЭБУ подтвердил {self.ecu_checksum:04X}, "
-            f"время {self.elapsed_s:.1f} с"
+            f"время {self.elapsed_s:.1f} с")
         )
 
 
@@ -662,8 +663,8 @@ class MT35EFinishResult:
 
     def summary(self) -> str:
         return (
-            f"VIN {self.vin}, shopcode {self.shopcode}, "
-            f"дата программирования {self.prog_date}, время {self.elapsed_s:.1f} с"
+            tr(f"VIN {self.vin}, shopcode {self.shopcode}, "
+            f"дата программирования {self.prog_date}, время {self.elapsed_s:.1f} с")
         )
 
 
@@ -676,16 +677,16 @@ def _normalize_mt35e_program_fields(
 ) -> tuple[str, bytes, str, bytes, bytes, str]:
     if vin is None:
         if client is None:
-            raise FlashError("VIN не указан")
+            raise FlashError(tr("VIN не указан"))
         vin_text = read_ecu_vin(client)
     else:
         vin_text = str(vin).strip()
     try:
         vin_bytes = vin_text.encode("ascii")
     except UnicodeEncodeError as exc:
-        raise FlashError("VIN должен быть ASCII") from exc
+        raise FlashError(tr("VIN должен быть ASCII")) from exc
     if len(vin_bytes) != 17:
-        raise FlashError(f"VIN должен быть длиной 17 символов, получено {len(vin_bytes)}")
+        raise FlashError(tr(f"VIN должен быть длиной 17 символов, получено {len(vin_bytes)}"))
     if isinstance(shopcode, str):
         shop_text = shopcode
         shop_bytes = shopcode.encode("ascii")
@@ -693,11 +694,11 @@ def _normalize_mt35e_program_fields(
         shop_bytes = bytes(shopcode)
         shop_text = shop_bytes.decode("ascii", "replace")
     if len(shop_bytes) != 10:
-        raise FlashError(f"код 3B 98 должен быть длиной 10 байт, получено {len(shop_bytes)}")
+        raise FlashError(tr(f"код 3B 98 должен быть длиной 10 байт, получено {len(shop_bytes)}"))
     try:
         date_bytes = mt35e_bcd_date(prog_date)
     except ValueError as exc:
-        raise FlashError(f"некорректная дата программирования: {exc}") from exc
+        raise FlashError(tr(f"некорректная дата программирования: {exc}")) from exc
     date_text = f"{date_bytes[0]:02X}{date_bytes[1]:02X}-{date_bytes[2]:02X}-{date_bytes[3]:02X}"
     return vin_text, vin_bytes, shop_text, shop_bytes, date_bytes, date_text
 
@@ -723,42 +724,42 @@ def _mt35e_reauth_after_reset(
             resp = client.request(b"\x27\x01", timeout_ms=step_timeout_ms)
             if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
                 raise KwpProtocolError(
-                    f"27 01 (повторно): неожиданный ответ {format_hex(resp)}", resp
+                    tr(f"27 01 (повторно): неожиданный ответ {format_hex(resp)}"), resp
                 )
             seed = int.from_bytes(resp[2:4], "big")
             key = mt35e_security_key(seed)
             _prog_step(
-                step, f"SecurityAccess 27 01 (повторно): seed {format_hex(resp[2:4])} — выполнено"
+                step, tr(f"SecurityAccess 27 01 (повторно): seed {format_hex(resp[2:4])} — выполнено")
             )
             resp = client.request(b"\x27\x02" + key, timeout_ms=step_timeout_ms)
             if len(resp) < 2 or resp[0] != 0x67 or resp[1] != 0x02:
                 raise KwpProtocolError(
-                    f"27 02 (повторно): неожиданный ответ {format_hex(resp)}", resp
+                    tr(f"27 02 (повторно): неожиданный ответ {format_hex(resp)}"), resp
                 )
         except NegativeResponseError as exc:
             if exc.nrc == 0x37 and attempt < attempts:
                 log.warning(
-                    "27 02 (повторно): NRC 0x37 requiredTimeDelayNotExpired — "
-                    "пауза %.1f с и повтор (попытка %d из %d)",
+                    tr("27 02 (повторно): NRC 0x37 requiredTimeDelayNotExpired — "
+                    "пауза %.1f с и повтор (попытка %d из %d)"),
                     retry_delay_s,
                     attempt,
                     attempts,
                 )
                 _prog_step(
                     step,
-                    f"SecurityAccess после сброса: ЭБУ просит паузу (NRC 0x37), "
-                    f"ждём {retry_delay_s:.1f} с — выполнено",
+                    tr(f"SecurityAccess после сброса: ЭБУ просит паузу (NRC 0x37), "
+                    f"ждём {retry_delay_s:.1f} с — выполнено"),
                 )
                 if retry_delay_s > 0:
                     time.sleep(retry_delay_s)
                 client.start_communication("fast", timeout_ms=init_timeout_ms)
-                _prog_step(step, "Fast Init перед повтором SecurityAccess — выполнено")
+                _prog_step(step, tr("Fast Init перед повтором SecurityAccess — выполнено"))
                 continue
             raise
         _prog_step(
             step,
-            f"Повторный SecurityAccess (seed {format_hex(seed.to_bytes(2, 'big'))}, "
-            f"ключ {format_hex(key)}) — выполнено",
+            tr(f"Повторный SecurityAccess (seed {format_hex(seed.to_bytes(2, 'big'))}, "
+            f"ключ {format_hex(key)}) — выполнено"),
         )
         return seed, key
     raise AssertionError("unreachable")
@@ -782,16 +783,16 @@ def _mt35e_finish_after_reset(
     if reauth_delay_s > 0:
         _prog_step(
             step,
-            f"Пауза {reauth_delay_s:.1f} с после сброса перед повторным SecurityAccess…",
+            tr(f"Пауза {reauth_delay_s:.1f} с после сброса перед повторным SecurityAccess…"),
         )
         time.sleep(reauth_delay_s)
         _prog_step(
-            step, f"Пауза {reauth_delay_s:.1f} с после сброса — выполнено"
+            step, tr(f"Пауза {reauth_delay_s:.1f} с после сброса — выполнено")
         )
         # After the pause the ECU no longer answers 27 01 until K-line is
         # re-initialised; SPS also sends a fresh fast init right before re-auth.
         client.start_communication("fast", timeout_ms=init_timeout_ms)
-        _prog_step(step, "Fast Init перед повторным SecurityAccess — выполнено")
+        _prog_step(step, tr("Fast Init перед повторным SecurityAccess — выполнено"))
     _mt35e_reauth_after_reset(
         client,
         step=step,
@@ -803,46 +804,46 @@ def _mt35e_finish_after_reset(
     # 13. Timing parameters again.
     resp = client.request(b"\x83\x00", timeout_ms=step_timeout_ms)
     if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x00:
-        raise KwpProtocolError(f"83 00 (повторно): неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, "Тайминги 83 00 (повторно) — выполнено")
+        raise KwpProtocolError(tr(f"83 00 (повторно): неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr("Тайминги 83 00 (повторно) — выполнено"))
     resp = client.request(b"\x83\x03\x00\xFE\x01\xFE\x00", timeout_ms=step_timeout_ms)
     if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x03:
-        raise KwpProtocolError(f"83 03 (повторно): неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, "Тайминги 83 03 (повторно) — выполнено")
+        raise KwpProtocolError(tr(f"83 03 (повторно): неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr("Тайминги 83 03 (повторно) — выполнено"))
 
     # 14. Write VIN (3B 90), shopcode (3B 98), programming date (3B 99).
     resp = client.request(b"\x3B\x90" + vin_bytes, timeout_ms=step_timeout_ms)
     if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x90:
-        raise KwpProtocolError(f"3B 90: неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, f"Запись VIN 3B 90 ({vin_text}) — выполнено")
+        raise KwpProtocolError(tr(f"3B 90: неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr(f"Запись VIN 3B 90 ({vin_text}) — выполнено"))
 
     resp = client.request(b"\x3B\x98" + shop_bytes, timeout_ms=step_timeout_ms)
     if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x98:
-        raise KwpProtocolError(f"3B 98: неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, f"Запись кода 3B 98 ({shop_text}) — выполнено")
+        raise KwpProtocolError(tr(f"3B 98: неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr(f"Запись кода 3B 98 ({shop_text}) — выполнено"))
 
     resp = client.request(b"\x3B\x99" + date_bytes, timeout_ms=step_timeout_ms)
     if len(resp) < 2 or resp[0] != 0x7B or resp[1] != 0x99:
-        raise KwpProtocolError(f"3B 99: неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, f"Запись даты 3B 99 ({format_hex(date_bytes)}) — выполнено")
+        raise KwpProtocolError(tr(f"3B 99: неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr(f"Запись даты 3B 99 ({format_hex(date_bytes)}) — выполнено"))
 
     # 15. Stop communication, fast init, final routine 31 08, stop again.
     resp = client.request(b"\x82", timeout_ms=step_timeout_ms)
     if not resp or resp[0] != 0xC2:
-        raise KwpProtocolError(f"82: неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, "Остановка обмена 82 — выполнено")
+        raise KwpProtocolError(tr(f"82: неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr("Остановка обмена 82 — выполнено"))
     client.start_communication("fast", timeout_ms=init_timeout_ms)
-    _prog_step(step, "Fast Init перед рутиной 31 08 — выполнено")
+    _prog_step(step, tr("Fast Init перед рутиной 31 08 — выполнено"))
 
     resp = client.request(b"\x31\x08", timeout_ms=step_timeout_ms, busy_retries=busy_retries)
     if len(resp) < 2 or resp[0] != 0x71 or resp[1] != 0x08:
-        raise KwpProtocolError(f"31 08: неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, "Рутина 31 08 — выполнено")
+        raise KwpProtocolError(tr(f"31 08: неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr("Рутина 31 08 — выполнено"))
 
     resp = client.request(b"\x82", timeout_ms=step_timeout_ms)
     if not resp or resp[0] != 0xC2:
-        raise KwpProtocolError(f"82 (финал): неожиданный ответ {format_hex(resp)}", resp)
-    _prog_step(step, "Финальная остановка обмена 82 — выполнено")
+        raise KwpProtocolError(tr(f"82 (финал): неожиданный ответ {format_hex(resp)}"), resp)
+    _prog_step(step, tr("Финальная остановка обмена 82 — выполнено"))
 
 
 def mt35e_finish_programming(
@@ -878,12 +879,12 @@ def mt35e_finish_programming(
             client.start_communication("fast", timeout_ms=init_timeout_ms)
         resp = client.request(b"\x11\x01", timeout_ms=step_timeout_ms)
         if not resp or resp[0] != 0x51:
-            raise KwpProtocolError(f"11 01: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Сброс ЭБУ 11 01 перед завершением — выполнено")
+            raise KwpProtocolError(tr(f"11 01: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr("Сброс ЭБУ 11 01 перед завершением — выполнено"))
         if reset_delay_s > 0:
             time.sleep(reset_delay_s)
         client.start_communication("fast", timeout_ms=init_timeout_ms)
-        _prog_step(step, "Fast Init после сброса — выполнено")
+        _prog_step(step, tr("Fast Init после сброса — выполнено"))
         _mt35e_finish_after_reset(
             client,
             vin_text=vin_text,
@@ -938,23 +939,23 @@ def mt35e_program_flash(
     data = bytes(image)
     if len(data) != MT35E_PROG_SIZE:
         raise FlashError(
-            f"образ MT35E должен быть {MT35E_PROG_SIZE} байт (0x78000, 480 КиБ), "
-            f"получено {len(data)}"
+            tr(f"образ MT35E должен быть {MT35E_PROG_SIZE} байт (0x78000, 480 КиБ), "
+            f"получено {len(data)}")
         )
     marker = mt35e_calibration_marker(data)
     if marker != MT35E_CAL_CHECKSUM_MARKER:
         raise FlashError(
-            f"неподдерживаемый формат образа: маркер {marker:#04x} по смещению "
+            tr(f"неподдерживаемый формат образа: маркер {marker:#04x} по смещению "
             f"{MT35E_CAL_CHECKSUM_MARKER_OFFSET:#x}, ожидается {MT35E_CAL_CHECKSUM_MARKER:#04x} "
-            "(MT35E 2.1)"
+            "(MT35E 2.1)")
         )
     if not mt35e_verify_calibration_checksum(data):
         stored = mt35e_stored_calibration_checksum(data)
         expected = mt35e_calibration_checksum(data)
         raise FlashError(
-            f"внутренняя контрольная сумма образа не совпадает: в файле {stored:04X}, "
+            tr(f"внутренняя контрольная сумма образа не совпадает: в файле {stored:04X}, "
             f"расчёт {expected:04X} (поле 2 байта LE по смещению {MT35E_CAL_CHECKSUM_OFFSET:#x}); "
-            "исправьте: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin"
+            "исправьте: python -m mt35e_flasher checksum FILE --fix -o FIXED.bin")
         )
     vin_text, vin_bytes, shop_text, shop_bytes, date_bytes, date_text = (
         _normalize_mt35e_program_fields(vin, shopcode, prog_date, client=client)
@@ -975,48 +976,48 @@ def mt35e_program_flash(
         resp = client.request(b"\x10\x85", timeout_ms=step_timeout_ms)
         _check_session_response(resp, 0x85, "StartDiagnosticSession 10 85")
         client.auto_recover = False
-        _prog_step(step, "Сессия 10 85 — выполнено")
+        _prog_step(step, tr("Сессия 10 85 — выполнено"))
 
         # 2. Security access: seed 1E 31 -> key 4B F8.
         resp = client.request(b"\x27\x01", timeout_ms=step_timeout_ms)
         if len(resp) != 4 or resp[0] != 0x67 or resp[1] != 0x01:
-            raise KwpProtocolError(f"27 01: неожиданный ответ {format_hex(resp)}", resp)
+            raise KwpProtocolError(tr(f"27 01: неожиданный ответ {format_hex(resp)}"), resp)
         seed = int.from_bytes(resp[2:4], "big")
-        _prog_step(step, f"SecurityAccess 27 01: seed {format_hex(resp[2:4])} — выполнено")
+        _prog_step(step, tr(f"SecurityAccess 27 01: seed {format_hex(resp[2:4])} — выполнено"))
         key = mt35e_security_key(seed)
         resp = client.request(b"\x27\x02" + key, timeout_ms=step_timeout_ms)
         if len(resp) < 2 or resp[0] != 0x67 or resp[1] != 0x02:
-            raise KwpProtocolError(f"27 02: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"SecurityAccess 27 02: ключ {format_hex(key)} принят — выполнено")
+            raise KwpProtocolError(tr(f"27 02: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr(f"SecurityAccess 27 02: ключ {format_hex(key)} принят — выполнено"))
 
         # 3. Routine 31 FD.
         client.start_routine_by_local_id(0xFD, timeout_ms=step_timeout_ms)
-        _prog_step(step, "Рутина 31 FD — выполнено")
+        _prog_step(step, tr("Рутина 31 FD — выполнено"))
 
         # 4. Timing parameters.
         resp = client.request(b"\x83\x00", timeout_ms=step_timeout_ms)
         if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x00:
-            raise KwpProtocolError(f"83 00: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Тайминги 83 00 — выполнено")
+            raise KwpProtocolError(tr(f"83 00: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr("Тайминги 83 00 — выполнено"))
         resp = client.request(b"\x83\x03\x00\xFE\x01\xFE\x00", timeout_ms=step_timeout_ms)
         if len(resp) < 2 or resp[0] != 0xC3 or resp[1] != 0x03:
-            raise KwpProtocolError(f"83 03: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, "Тайминги 83 03 — выполнено")
+            raise KwpProtocolError(tr(f"83 03: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr("Тайминги 83 03 — выполнено"))
 
         # 5. Last-moment supply check immediately before erase (after backup,
         # 11 01/fast init and any 10–13 minute pause).
         if voltage_check is not None:
             voltage_check()
-            _prog_step(step, "Проверка напряжения перед 31 01 — выполнено")
+            _prog_step(step, tr("Проверка напряжения перед 31 01 — выполнено"))
         # Routine 31 01 (erase).
         client.start_routine_by_local_id(0x01, timeout_ms=step_timeout_ms)
-        _prog_step(step, "Рутина 31 01 (стирание) — выполнено")
+        _prog_step(step, tr("Рутина 31 01 (стирание) — выполнено"))
 
         # 6. RequestDownload: bare 34 -> 74 FF.
         resp = client.request(b"\x34", timeout_ms=step_timeout_ms)
         if not resp or resp[0] != 0x74:
-            raise KwpProtocolError(f"34: неожиданный ответ {format_hex(resp)}", resp)
-        _prog_step(step, f"RequestDownload 34 — выполнено (ответ {format_hex(resp)})")
+            raise KwpProtocolError(tr(f"34: неожиданный ответ {format_hex(resp)}"), resp)
+        _prog_step(step, tr(f"RequestDownload 34 — выполнено (ответ {format_hex(resp)})"))
 
         # 7. TransferData: 0x36 + 3-byte address + 250 data bytes (last 20).
         offset = 0
@@ -1026,47 +1027,47 @@ def mt35e_program_flash(
             chunk = data[offset : offset + MT35E_PROG_BLOCK_SIZE]
             address = MT35E_PROG_BASE + offset
             if address > 0xFFFFFF:
-                raise FlashError(f"адрес {address:#x} не помещается в 3 байта")
+                raise FlashError(tr(f"адрес {address:#x} не помещается в 3 байта"))
             extra = client.download_block(
                 address.to_bytes(3, "big") + chunk, timeout_ms=block_timeout_ms
             )
             if extra:
-                log.debug("0x36 ответ содержит дополнительные байты: %s", format_hex(extra))
+                log.debug(tr("0x36 ответ содержит дополнительные байты: %s"), format_hex(extra))
             offset += len(chunk)
             block_count += 1
             if progress:
                 progress(offset, len(data))
         _prog_step(
             step,
-            f"TransferData 36: {len(data)} байт, {block_count} блоков — выполнено",
+            tr(f"TransferData 36: {len(data)} байт, {block_count} блоков — выполнено"),
         )
 
         # 8. RequestTransferExit 37.
         client.request_transfer_exit(timeout_ms=block_timeout_ms)
-        _prog_step(step, "RequestTransferExit 37 — выполнено")
+        _prog_step(step, tr("RequestTransferExit 37 — выполнено"))
 
         # 9. Routine 31 02 -> ECU returns 2-byte additive checksum (SPS: 13 3E).
         extra = client.start_routine_by_local_id(0x02, timeout_ms=step_timeout_ms)
         if len(extra) < 2:
-            raise KwpProtocolError("31 02 не вернула контрольную сумму", extra)
+            raise KwpProtocolError(tr("31 02 не вернула контрольную сумму"), extra)
         ecu_checksum = int.from_bytes(extra[:2], "big")
         if ecu_checksum != expected_checksum:
             raise FlashError(
-                f"контрольная сумма не совпала: ЭБУ {ecu_checksum:#06x}, образ {expected_checksum:#06x}"
+                tr(f"контрольная сумма не совпала: ЭБУ {ecu_checksum:#06x}, образ {expected_checksum:#06x}")
             )
         _prog_step(
             step,
-            f"Рутина 31 02 (проверка) — выполнено, контрольная сумма {ecu_checksum:04X}",
+            tr(f"Рутина 31 02 (проверка) — выполнено, контрольная сумма {ecu_checksum:04X}"),
         )
 
         # 10-11. Reset, fast init, reset again, fast init (exactly as SPS).
         for reset_title, init_title in (
-            ("Сброс ЭБУ 11 01 — выполнено", "Fast Init после сброса — выполнено"),
-            ("Повторный сброс ЭБУ 11 01 — выполнено", "Fast Init (повторно) — выполнено"),
+            (tr("Сброс ЭБУ 11 01 — выполнено"), tr("Fast Init после сброса — выполнено")),
+            (tr("Повторный сброс ЭБУ 11 01 — выполнено"), tr("Fast Init (повторно) — выполнено")),
         ):
             resp = client.request(b"\x11\x01", timeout_ms=step_timeout_ms)
             if not resp or resp[0] != 0x51:
-                raise KwpProtocolError(f"11 01: неожиданный ответ {format_hex(resp)}", resp)
+                raise KwpProtocolError(tr(f"11 01: неожиданный ответ {format_hex(resp)}"), resp)
             _prog_step(step, reset_title)
             if reset_delay_s > 0:
                 time.sleep(reset_delay_s)
@@ -1129,7 +1130,7 @@ def read_flash_rba(
         addr = base + len(out)
         data = client.read_memory_by_address(addr, n, alfid=alfid)
         if len(data) == 0:
-            raise FlashError(f"0x23 вернул 0 байт по адресу {addr:#x}")
+            raise FlashError(tr(f"0x23 вернул 0 байт по адресу {addr:#x}"))
         if len(data) > n:
             data = data[:n]
         out += data
@@ -1138,7 +1139,7 @@ def read_flash_rba(
         if pause_s:
             time.sleep(pause_s)
     if len(out) != size:
-        raise FlashError(f"прочитано {len(out)} из {size} байт")
+        raise FlashError(tr(f"прочитано {len(out)} из {size} байт"))
     return bytes(out)
 
 
@@ -1158,14 +1159,14 @@ def read_flash_upload(
     # A KWP2000 K-line message payload is at most 255 bytes (SID + data),
     # so at most 254 data bytes can arrive in a 0x76 response.
     data_per_block = max(1, min(254, max_block - 1))
-    log.info("RequestUpload OK: maxNumberOfBlockLength=%d -> по %d байт", max_block, data_per_block)
+    log.info(tr("RequestUpload OK: maxNumberOfBlockLength=%d -> по %d байт"), max_block, data_per_block)
     out = bytearray()
     try:
         while len(out) < size:
             _check_cancel(cancel)
             block = client.upload_block(timeout_ms=block_timeout_ms)
             if not block:
-                raise FlashError(f"0x36 вернул пустой блок на смещении {len(out):#x}")
+                raise FlashError(tr(f"0x36 вернул пустой блок на смещении {len(out):#x}"))
             remaining = size - len(out)
             if len(block) > remaining:
                 block = block[:remaining]
@@ -1177,9 +1178,9 @@ def read_flash_upload(
         try:
             client.request_transfer_exit(timeout_ms=block_timeout_ms)
         except Exception as exc:  # noqa: BLE001 - best effort
-            log.debug("RequestTransferExit после upload: %s", exc)
+            log.debug(tr("RequestTransferExit после upload: %s"), exc)
     if len(out) != size:
-        raise FlashError(f"прочитано {len(out)} из {size} байт")
+        raise FlashError(tr(f"прочитано {len(out)} из {size} байт"))
     return bytes(out)
 
 
@@ -1216,7 +1217,7 @@ def read_flash(
     for addr in candidates:
         for m in methods:
             started = time.monotonic()
-            log.info("Чтение FLASH: метод=%s, база=%#x, размер=%d", m, addr, size)
+            log.info(tr("Чтение FLASH: метод=%s, база=%#x, размер=%d"), m, addr, size)
             try:
                 if m == "upload":
                     data = read_flash_upload(
@@ -1229,23 +1230,23 @@ def read_flash(
                 return ReadResult(data=data, base=addr, method=m, elapsed_s=time.monotonic() - started)
             except NegativeResponseError as exc:
                 msg = f"{m} @ {addr:#x}: NRC {exc.nrc:#04x} ({exc})"
-                log.info("Не вышло: %s", msg)
+                log.info(tr("Не вышло: %s"), msg)
                 failures.append(msg)
             except NoResponseError as exc:
-                msg = f"{m} @ {addr:#x}: нет ответа ({exc})"
-                log.info("Не вышло: %s", msg)
+                msg = tr(f"{m} @ {addr:#x}: нет ответа ({exc})")
+                log.info(tr("Не вышло: %s"), msg)
                 failures.append(msg)
             except FlashCancelled:
                 raise
             except (KwpError, FlashError, ValueError) as exc:
                 msg = f"{m} @ {addr:#x}: {exc}"
-                log.info("Не вышло: %s", msg)
+                log.info(tr("Не вышло: %s"), msg)
                 failures.append(msg)
-    detail = "\n  ".join(failures) if failures else "нет попыток"
+    detail = "\n  ".join(failures) if failures else tr("нет попыток")
     raise FlashError(
-        "Не удалось прочитать FLASH штатными сервисами KWP2000.\n"
+        tr("Не удалось прочитать FLASH штатными сервисами KWP2000.\n"
         "Вероятно, MT35E 2.1 требует проприетарную последовательность/ядро.\n"
-        "Подробности попыток:\n  " + detail
+        "Подробности попыток:\n  ") + detail
     )
 
 
@@ -1265,7 +1266,7 @@ def run_pre_steps(client: KwpClient, steps: Sequence[str] | None, *, timeout_ms:
         low = text.lower()
         if low.startswith("sleep:") or low.startswith("wait:"):
             ms = int(text.split(":", 1)[1].strip(), 0)
-            log.info("Пауза %d мс", ms)
+            log.info(tr("Пауза %d мс"), ms)
             time.sleep(max(0, ms) / 1000.0)
             continue
         req = bytes.fromhex(text.replace(" ", "").replace(",", "").replace("0x", ""))
@@ -1301,7 +1302,7 @@ def write_flash_download(
     _check_cancel(cancel)
     max_block = client.request_download(base, len(data), alfid=alfid, dfi=dfi, timeout_ms=step_timeout_ms)
     data_per_block = max(1, min(254, max_block - 1))
-    log.info("RequestDownload OK: maxNumberOfBlockLength=%d -> по %d байт", max_block, data_per_block)
+    log.info(tr("RequestDownload OK: maxNumberOfBlockLength=%d -> по %d байт"), max_block, data_per_block)
     offset = 0
     failed: BaseException | None = None
     try:
@@ -1319,14 +1320,14 @@ def write_flash_download(
         try:
             client.request_transfer_exit(timeout_ms=block_timeout_ms)
         except Exception as exc:  # noqa: BLE001
-            log.debug("RequestTransferExit после download: %s", exc)
+            log.debug(tr("RequestTransferExit после download: %s"), exc)
             if failed is None:
-                raise FlashError(f"RequestTransferExit не прошёл: {exc}") from exc
+                raise FlashError(tr(f"RequestTransferExit не прошёл: {exc}")) from exc
     if failed is None and offset == len(data):
         try:
             run_pre_steps(client, post_steps, timeout_ms=step_timeout_ms)
         except Exception as exc:  # noqa: BLE001
-            raise FlashError(f"пост-шаги после записи не прошли: {exc}") from exc
+            raise FlashError(tr(f"пост-шаги после записи не прошли: {exc}")) from exc
 
 
 def write_flash_wma(
@@ -1380,7 +1381,7 @@ def _probe_memory_services(
     items: list[ProbeItem] = []
     for base in bases:
         # ReadMemoryByAddress (0x23)
-        name = f"ReadMemoryByAddress @ {base:#010x} ({length} байт){suffix}"
+        name = tr(f"ReadMemoryByAddress @ {base:#010x} ({length} байт){suffix}")
         try:
             data = client.read_memory_by_address(base, length)
             text = format_hex(data)
@@ -1390,7 +1391,7 @@ def _probe_memory_services(
             items.append(ProbeItem(name, False, str(exc)))
 
         # RequestUpload (0x35) + one TransferData (0x36)
-        name = f"RequestUpload @ {base:#010x} ({length} байт){suffix}"
+        name = tr(f"RequestUpload @ {base:#010x} ({length} байт){suffix}")
         try:
             max_block = client.request_upload(base, length)
             block = b""
@@ -1446,14 +1447,14 @@ def probe_read_services(
             try:
                 client.start_diagnostic_session(mode)
             except Exception as exc:  # noqa: BLE001
-                items.append(ProbeItem(f"Повторный вход в сессию {mode:#04x}", False, str(exc)))
+                items.append(ProbeItem(tr(f"Повторный вход в сессию {mode:#04x}"), False, str(exc)))
                 continue
-            items.extend(_probe_memory_services(client, bases, length, suffix=f" [сессия {mode:#04x}]"))
+            items.extend(_probe_memory_services(client, bases, length, suffix=tr(f" [сессия {mode:#04x}]")))
         try:
             client.start_diagnostic_session(0x81)
-            items.append(ProbeItem("Возврат в сессию 0x81", True, ""))
+            items.append(ProbeItem(tr("Возврат в сессию 0x81"), True, ""))
         except Exception as exc:  # noqa: BLE001
-            items.append(ProbeItem("Возврат в сессию 0x81", False, str(exc)))
+            items.append(ProbeItem(tr("Возврат в сессию 0x81"), False, str(exc)))
 
     # ReadDTCByStatus
     try:
@@ -1462,7 +1463,7 @@ def probe_read_services(
             ProbeItem(
                 f"ReadDTCByStatus (status={variant[0]:#04x}, group={variant[1]:#06x})",
                 True,
-                f"{len(dtcs)} кодов" + (": " + ", ".join(d.code_text for d in dtcs[:8]) if dtcs else ""),
+                tr(f"{len(dtcs)} кодов") + (": " + ", ".join(d.code_text for d in dtcs[:8]) if dtcs else ""),
             )
         )
     except Exception as exc:  # noqa: BLE001

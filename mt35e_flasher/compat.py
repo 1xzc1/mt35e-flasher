@@ -16,6 +16,7 @@ engine ECU identification.
 """
 
 from __future__ import annotations
+from .i18n import tr
 
 import re
 import struct
@@ -37,11 +38,11 @@ class ImageToken:
 
     def label(self) -> str:
         names = {
-            "engine": "двигатель",
-            "software": "ПО",
-            "part": "номер",
-            "calibration": "калибровка",
-            "other": "токен",
+            "engine": tr("двигатель"),
+            "software": tr("ПО"),
+            "part": tr("номер"),
+            "calibration": tr("калибровка"),
+            "other": tr("токен"),
         }
         return names.get(self.kind, self.kind)
 
@@ -76,29 +77,29 @@ class SoftwareCompat:
     def lines(self) -> list[str]:
         if self.unknown:
             return [
-                "? Совместимость ПО: в образе не найдены токены идентификации "
-                "(каталог 0x77FC0) — проверить нельзя"
+                tr("? Совместимость ПО: в образе не найдены токены идентификации "
+                "(каталог 0x77FC0) — проверить нельзя")
             ]
         if self.ok:
             values = ", ".join(t.value for t in self.tokens)
             return [
-                "✓ Совместимость ПО (1A 80 ↔ образ): все токены образа найдены в ЭБУ "
-                f"({values})"
+                tr("✓ Совместимость ПО (1A 80 ↔ образ): все токены образа найдены в ЭБУ "
+                f"({values})")
             ]
         missing = ", ".join(t.value for t in self.missing)
         found = ", ".join(t.value for t in self.matched) or "—"
         return [
-            "✗ Совместимость ПО (1A 80 ↔ образ): в ответе ЭБУ не найдены токены образа: "
-            f"{missing} (найдено: {found}) — образ от другой версии/ЭБУ?"
+            tr("✗ Совместимость ПО (1A 80 ↔ образ): в ответе ЭБУ не найдены токены образа: "
+            f"{missing} (найдено: {found}) — образ от другой версии/ЭБУ?")
         ]
 
     @property
     def summary(self) -> str:
         if self.unknown:
-            return "совместимость ПО не проверить (нет токенов в образе)"
+            return tr("совместимость ПО не проверить (нет токенов в образе)")
         if self.ok:
-            return "токены ПО совпадают: " + ", ".join(self.values)
-        return "не совпадают токены: " + ", ".join(t.value for t in self.missing)
+            return tr("токены ПО совпадают: ") + ", ".join(self.values)
+        return tr("не совпадают токены: ") + ", ".join(t.value for t in self.missing)
 
     @property
     def values(self) -> tuple[str, ...]:
